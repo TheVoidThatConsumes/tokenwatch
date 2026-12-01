@@ -94,7 +94,15 @@ def to_envelope_finding(f, subtype_counters):
         "title": f["label"],
         "description": description,
         "location": _location(f),
+        # --- native fields (schema permits additionalProperties) so dashboards
+        #     can render layer/file/line/commit/type without re-parsing ---
+        "layer": f.get("layer"),
+        "secret_type": subtype,
+        "file": f.get("file"),
+        "line": f.get("line"),
     }
+    if "commit" in f:
+        envelope_finding["commit"] = f["commit"]
     if evidence:
         envelope_finding["evidence"] = evidence
     return envelope_finding
