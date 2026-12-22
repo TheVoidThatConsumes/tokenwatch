@@ -1,20 +1,26 @@
 """
 scanner_core.py — detection layer for tokenwatch
 
-Three independent signals, combined by scan_text():
+Four signals, combined by scan_text():
   1. PATTERNS      — regex signatures for known secret formats
   2. assignments   — keyword = value pairs (quoted OR unquoted, e.g. .env files)
   3. entropy()     — Shannon entropy scoring for high-randomness strings that
                      don't match a known pattern, with an alphabet-aware
                      threshold so restricted alphabets (hex) can still score.
+  4. decoding      — base64/hex/percent-encoded runs are decoded and rescanned
+                     (bounded depth/size), because secrets are often hidden one
+                     encoding deep (TW-I1).
 
-Kept dependency-free (stdlib `re` + `math` only) so tokenwatch works as a
-zero-install, copy-paste-friendly CLI.
+Kept dependency-free (stdlib only) so tokenwatch works as a zero-install,
+copy-paste-friendly CLI.
 """
 
+import base64
 import hashlib
+import heapq
 import math
 import re
+import urllib.parse
 from collections import Counter
 
 # ---------------------------------------------------------------------------
@@ -357,17 +363,273 @@ def scan_entropy(text):
     return findings
 
 
-def scan_text(text):
-    """Run all layers on a text blob, dedupe overlapping hits per line."""
+# ---------------------------------------------------------------------------
+# Layer 4: recursive decoding (TW-I1)
+# ---------------------------------------------------------------------------
+# Secrets are often hidden one encoding deep: base64 in a config value,
+# percent-encoding in a URL, hex in a fixture. Decode bounded candidates and
+# rescan the result with the normal layers. Every finding is attributed to the
+# line of the *outer* encoded blob and its label records the decode chain.
+#
+# Bounds matter more than depth: a 1 MiB file scanned across history must not
+# turn into an exponential decode. Candidates, decoded bytes, depth and
+# emitted findings are all capped, and binary/non-UTF-8 decodes are dropped.
+
+DECODE_MAX_DEPTH = 3
+_DECODE_MIN_LEN = 16
+_DECODE_MAX_CANDIDATE = 4096
+_DECODE_MAX_TOTAL = 64 * 1024      # decoded characters per text blob
+_DECODE_MAX_CANDIDATES = 512       # decode attempts per text blob
+_DECODE_MAX_FINDINGS = 32
+_DECODE_PRINTABLE_RATIO = 0.90
+_DECODE_MIN_RUN = 12
+
+_B64_CANDIDATE_RE = re.compile(
+    # base64url's -_ are translated to +/ before decoding.
+    r"[A-Za-z0-9+/_-]{%d,%d}={0,2}" % (_DECODE_MIN_LEN, _DECODE_MAX_CANDIDATE))
+# No lookarounds here: a failing lookahead after a greedy bounded repeat
+# backtracks over the whole run (quadratic on a long alphanumeric line). The
+# token boundaries are checked in code instead.
+_HEX_CANDIDATE_RE = re.compile(
+    r"[0-9a-fA-F]{%d,%d}" % (_DECODE_MIN_LEN, _DECODE_MAX_CANDIDATE))
+_PERCENT_CANDIDATE_RE = re.compile(
+    # Same character cap as the other decoders (each %XX is 3 chars).
+    r"(?:%%[0-9A-Fa-f]{2}){%d,%d}"
+    % (_DECODE_MIN_LEN // 2, _DECODE_MAX_CANDIDATE // 3))
+# Wrapped/MIME base64: pure-base64 lines belong together (YAML block
+# scalars, MIME bodies). Grouped in code (linear) rather than with a regex:
+# a multi-line alternation backtracks badly on long single-line inputs.
+_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
+_WRAPPED_JOIN_CAP = 64 * 1024
+_PRINTABLE_RUN_RE = re.compile(
+    r"[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]{%d,}" % _DECODE_MIN_RUN)
+_B64URL_TRANS = str.maketrans("-_", "+/")
+
+
+def _decode_text(raw):
+    """UTF-8 when valid, else latin-1 (never fails, one char per byte).
+
+    A strict-only decode would drop a whole blob because of a few binary
+    bytes around an intact secret; latin-1 keeps the ASCII runs intact and
+    the printable-run filter in _scan_decoded_content decides what is
+    scanned.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _decode_base64(s):
+    try:
+        raw = base64.b64decode(
+            s.translate(_B64URL_TRANS) + "=" * (-len(s) % 4), validate=True)
+    except ValueError:
+        return None
+    return _decode_text(raw)
+
+
+def _decode_hex(s):
+    if len(s) % 2:
+        return None  # not a clean hex payload; never guess a truncated one
+    try:
+        return _decode_text(bytes.fromhex(s))
+    except ValueError:
+        return None
+
+
+def _decode_percent(s):
+    return _decode_text(urllib.parse.unquote_to_bytes(s))
+
+
+_DECODERS = (
+    ("base64", _B64_CANDIDATE_RE, _decode_base64),
+    ("hex", _HEX_CANDIDATE_RE, _decode_hex),
+    ("percent", _PERCENT_CANDIDATE_RE, _decode_percent),
+)
+
+
+def _printable_ratio(s):
+    if not s:
+        return 0.0
+    printable = sum(1 for ch in s if ch.isprintable() or ch in "\n\r\t")
+    return printable / len(s)
+
+
+def _wrapped_b64_blocks(text):
+    """Yield (offset, joined) for runs of consecutive pure-base64 lines."""
+    block = []
+    block_len = 0
+    start = 0
+    for line, offset in _iter_lines(text):
+        stripped = line.strip()
+        # The last line of a wrapped block is short (padded or not).
+        continues = bool(block) and len(stripped) >= 4
+        if (len(stripped) >= 12 or continues) and _B64_LINE_RE.match(stripped):
+            if not block:
+                start = offset
+            if block_len + len(stripped) <= _WRAPPED_JOIN_CAP:
+                block.append(stripped)
+                block_len += len(stripped)
+            # past the cap the rest of the block is ignored, not accumulated
+        else:
+            if len(block) >= 2:
+                yield start, "".join(block)
+            block = []
+            block_len = 0
+    if len(block) >= 2:
+        yield start, "".join(block)
+
+
+def _iter_lines(text):
+    """Yield (line, offset) without materializing the whole line list."""
+    start = 0
+    while start < len(text):
+        end = text.find("\n", start)
+        if end < 0:
+            yield text[start:], start
+            return
+        yield text[start:end + 1], start
+        start = end + 1
+
+
+def _matches_for(text, name, regex, decode):
+    """One decoder's matches, in offset order (a sorted stream)."""
+    for m in regex.finditer(text):
+        if name == "hex":
+            start, end = m.start(), m.end()
+            if ((start and text[start - 1].isalnum())
+                    or (end < len(text) and text[end].isalnum())):
+                continue  # slice of a longer alphanumeric token, not hex
+        yield m.start(), name, m.group(0), decode
+
+
+def _decoder_streams(text):
+    """One offset-sorted stream per decoder: heapq.merge requires sorted inputs."""
+    return (_matches_for(text, name, regex, decode)
+            for name, regex, decode in _DECODERS)
+
+
+def _wrapped_stream(text):
+    for offset, joined in _wrapped_b64_blocks(text):
+        yield offset, "base64", joined, _decode_base64
+
+
+def _decoded_candidates(text):
+    """Yield (chain_name, offset, decoded_text) in document order, lazily.
+
+    Document order matters: the attempt budget is global, so a secret on
+    line 1 must not be starved by decodable junk after it. Lazy matters too:
+    the consumer's caps must bound the work, not just the findings, so
+    nothing is decoded before it is actually consumed.
+    """
+    streams = (*_decoder_streams(text), _wrapped_stream(text))
+    for offset, name, raw, decode in heapq.merge(
+            *streams, key=lambda item: item[0]):
+        decoded = decode(raw)
+        if not decoded or decoded.strip() == raw.strip():
+            continue
+        if (_printable_ratio(decoded) < 0.5
+                and not _PRINTABLE_RUN_RE.search(decoded)):
+            continue  # binary payload with no intact text run at all
+        yield name, offset, decoded
+
+
+def _scan_layers(text):
+    """Run the three direct layers on a text blob, dedupe per line."""
     pattern_hits = scan_patterns(text)
     assignment_hits = scan_assignments(text)
     entropy_hits = scan_entropy(text)
 
-    # Dedupe: if a more specific layer already caught something on this line,
-    # don't also report it as a generic entropy/assignment hit.
     claimed_lines = {f["line"] for f in pattern_hits}
     assignment_hits = [f for f in assignment_hits if f["line"] not in claimed_lines]
     claimed_lines |= {f["line"] for f in assignment_hits}
     entropy_hits = [f for f in entropy_hits if f["line"] not in claimed_lines]
 
     return pattern_hits + assignment_hits + entropy_hits
+
+
+def _scan_decoded_content(decoded):
+    """Scan a decoded blob; mostly-binary blobs contribute only printable runs.
+
+    A whole-blob printable-ratio filter would drop an intact ASCII key padded
+    with a few NUL bytes, so binary data is split into printable runs instead.
+
+    Entropy-only hits are deliberately dropped here: decoded content is
+    opaque by nature and the entropy heuristic on it is a false-positive
+    surface (e.g. a base64 JSON id field), while pattern and assignment hits
+    keep the strong signals.
+    """
+    if _printable_ratio(decoded) >= _DECODE_PRINTABLE_RATIO:
+        contents = [decoded]
+    else:
+        # Scan each printable run on its own: joining runs would fabricate
+        # adjacency across the binary bytes between them.
+        contents = [run for run in _PRINTABLE_RUN_RE.findall(decoded) if run.strip()]
+    found = []
+    for content in contents:
+        found.extend(f for f in _scan_layers(content) if f["layer"] != "entropy")
+    return found
+
+
+def scan_decoded(text, direct_findings):
+    """Rescan base64/hex/percent-decoded content, bounded (TW-I1).
+
+    Breadth-first so the shallowest encoding wins, deduped by secret identity
+    against direct findings and against itself. The attempt budget is charged
+    only for unique content, in document order, and an oversized decode is
+    truncated to the remaining budget (never dropped whole).
+    """
+    direct_hashes = {f["match_sha256"] for f in direct_findings}
+    emitted = set()
+    findings = []
+    seen_content = {text}
+    # (content, chain, depth, outer_line or None when content is the original)
+    frontier = [(text, (), 0, None)]
+    head = 0
+    attempts = 0
+    total_decoded = 0
+
+    while head < len(frontier) and len(findings) < _DECODE_MAX_FINDINGS:
+        content, chain, depth, outer_line = frontier[head]
+        head += 1
+        if depth >= DECODE_MAX_DEPTH:
+            continue
+        for name, offset, decoded in _decoded_candidates(content):
+            if decoded in seen_content:
+                continue  # duplicates cost nothing
+            seen_content.add(decoded)
+            attempts += 1
+            if attempts > _DECODE_MAX_CANDIDATES:
+                return findings
+            remaining = _DECODE_MAX_TOTAL - total_decoded
+            if remaining < _DECODE_MIN_LEN:
+                return findings
+            truncated = len(decoded) > remaining
+            if truncated:
+                decoded = decoded[:remaining]
+            total_decoded += len(decoded)
+            new_chain = chain + (name,)
+            line = outer_line
+            if line is None:
+                line = text.count("\n", 0, offset) + 1
+            for f in _scan_decoded_content(decoded):
+                if f["match_sha256"] in direct_hashes or f["match_sha256"] in emitted:
+                    continue
+                inner = dict(f)
+                inner["label"] = f"{f['label']} [decoded: {'->'.join(new_chain)}]"
+                inner["line"] = line
+                emitted.add(f["match_sha256"])
+                findings.append(inner)
+                if len(findings) >= _DECODE_MAX_FINDINGS:
+                    return findings
+            if truncated:
+                return findings
+            frontier.append((decoded, new_chain, depth + 1, line))
+    return findings
+
+
+def scan_text(text):
+    """Run all layers on a text blob, dedupe overlapping hits per line."""
+    direct = _scan_layers(text)
+    return direct + scan_decoded(text, direct)

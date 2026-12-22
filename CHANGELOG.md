@@ -4,6 +4,19 @@ All notable changes to tokenwatch are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **TW-I1**: recursive decoding layer. base64 (standard, URL-safe and
+  wrapped/MIME blocks), hex and percent-encoded runs are decoded and
+  rescanned by the pattern/assignment layers, up to 3 levels deep. Entropy
+  is not re-run on decoded content. Bounded (document-order attempt budget,
+  candidates, decoded bytes, depth, emitted findings); mostly-binary decodes
+  contribute only printable runs; findings are attributed to the outer line
+  and labeled with the decode chain. Negligible runtime cost on real repos
+  (1 MiB adversarial inputs stay well under a second).
+
 ## [0.8.1] — 2026-12-22
 
 ### Fixed

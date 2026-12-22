@@ -10,11 +10,12 @@ Secrets leak into repositories constantly, usually by accident: a developer hard
 
 ## How it works
 
-Three independent detection layers, run together on every file:
+Four detection layers, run together on every file:
 
 - **Pattern matching** — regex signatures for known secret formats: AWS access keys, GitHub tokens (`ghp_`, `ghs_`, `gho_`, fine-grained `github_pat_`), GitLab runner registration tokens (`GR1348`), Stripe live keys, JWT structure, PEM private key headers, database connection strings, Slack tokens, generic bearer tokens and API key assignments.
 - **Assignment scanning** — keyword/value pairs such as `DB_PASSWORD=...`, including **unquoted** `.env`-style values, gated by entropy so placeholders like `changeme` or `os.getenv(...)` are not reported.
 - **Entropy scoring** — a secondary signal for high-randomness strings that don't match any known pattern. The threshold is alphabet-aware: a 64-character hex secret tops out at 4.0 bits/char and could never reach a fixed 4.5 threshold, so the bar scales with each candidate's alphabet and length (capped at 4.5). File and module paths, UUIDs, and integrity hashes are filtered out before scoring.
+- **Recursive decoding** (TW-I1) — base64 (including URL-safe and wrapped/MIME blocks), hex and percent-encoded runs are decoded and rescanned by the pattern and assignment layers, up to 3 levels deep, because a secret is often hidden one encoding deep. Entropy is not re-run on decoded content (deliberately opaque data would only add noise). Depth, candidate count, decoded size and emitted findings are all capped; mostly-binary decodes contribute only their printable runs; a finding is attributed to the line of the outer blob and labeled with its decode chain (e.g. `[decoded: base64->percent]`).
 
 Findings are redacted before they're ever stored or printed: the mask keeps at most 25% of a secret's characters (proportional to its length), never a fixed 8.
 
