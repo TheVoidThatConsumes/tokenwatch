@@ -147,6 +147,8 @@ A tamper warning is printed to stderr before the scan runs and causes the proces
 tokenwatch init --force
 ```
 
+An intentional workflow edit does the same thing: a Dependabot bump of a pinned action SHA (or any manual edit) invalidates the state until `init --force` is run and the refreshed `.tokenwatch_state` is committed. Those PRs are red by design; merge deliberately and repair the state in the same window.
+
 **Key handling:** commit both `.tokenwatch_state` and the workflow file, and protect changes to them with branch protection / required review. Anyone who can commit both can rewrite the baseline. For a cryptographic check, set a `TOKENWATCH_STATE_KEY` secret in CI: `init` then stores an HMAC-SHA256 of the workflow in state, and scans verify it, so an attacker who edits the workflow (and recomputes the plain hash) without the key is still caught. Losing the key means re-running `init --force` with a new one.
 
 ## Suppressing false positives
