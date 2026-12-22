@@ -91,6 +91,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   secrets) is pinned by `tests/test_benchmark.py`, and the measured numbers
   are in the README. SecretBench itself is access-gated, so its numbers must
   be produced by running the documented command on an export.
+- **TW-I7**: Ed25519 detached signatures for baselines and state. New
+  `tokenwatch sign <file> [--key PATH]` creates `<file>.sig` with OpenSSH
+  ssh-keygen (namespace `file`; a `.pub` key or no `--key` uses ssh-agent), so
+  there is still no Python crypto dependency and key material is never
+  printed. `.tokenwatch.baseline.sig` and `.tokenwatch_state.sig` are
+  auto-detected and verified on scan against `--allowed-signers` /
+  `TOKENWATCH_ALLOWED_SIGNERS` / `.github/allowed_signers`, with the principal
+  from `--signer-identity` (default: the first principal in the file). The
+  signed file is read once with a hard bound (the verified bytes are the
+  parsed/applied bytes), argv is fixed (no shell), and the subprocess has a
+  timeout. Signature paths are checked with lstat, so a broken symlink or a
+  directory is refused instead of being mistaken for an absent signature.
+  A present-but-unverifiable signature refuses the scan (exit 2 with a
+  coverage-gap envelope under `--json` for baselines; state signature
+  failures are tampering, exit 1), a present signature with no trust anchor
+  is refused, and a missing signature with a configured anchor is tampering
+  for state and a warning for baselines. New `--require-signature` makes an
+  unsigned baseline a refusal, and `init` now generates a strict workflow
+  (`--allowed-signers .github/allowed_signers --require-signature` plus a
+  `test -s .tokenwatch_state.sig` step) whenever the repo has an anchor, so
+  deleting a signature cannot downgrade CI. HMAC remains fully supported for
+  automation and legacy repos and warns that Ed25519 is preferred when it is
+  the only authentication; a verified Ed25519 signature makes an uncheckable
+  HMAC field advisory instead of refusing suppression. `init` drops a stale
+  state signature with a warning.
 
 ## [0.8.1] — 2026-12-22
 

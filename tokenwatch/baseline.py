@@ -41,7 +41,21 @@ import re
 from datetime import date
 from pathlib import Path
 
+try:
+    from tokenwatch.signing import (
+        MAX_SIGNED_BYTES, SignatureError, check_detached_signature,
+        ssh_keygen_path,
+    )
+except ImportError:  # script-dir layout
+    from signing import (
+        MAX_SIGNED_BYTES, SignatureError, check_detached_signature,
+        ssh_keygen_path,
+    )
+
 BASELINE_VERSION = 1
+# A baseline larger than the signature-verification bound could never be
+# verified, and unbounded reads are a memory DoS: refuse it at load time.
+MAX_BASELINE_BYTES = MAX_SIGNED_BYTES
 FINGERPRINT_PREFIX = "twfp1"
 FINGERPRINT_RE = re.compile(r"^twfp1:[0-9a-f]{64}$")
 
@@ -50,6 +64,10 @@ _WILDCARDS = set("*?[]")
 
 class BaselineError(ValueError):
     """Baseline unreadable, malformed, or failed authentication."""
+
+
+class BaselineSignatureError(BaselineError):
+    """A present Ed25519 signature could not be verified (fail closed)."""
 
 
 # ---------------------------------------------------------------------------
@@ -193,26 +211,39 @@ class Baseline:
             "version": BASELINE_VERSION, "entries": entries,
         }
 
-    def apply(self, findings, key=None, today=None):
+    def apply(self, findings, key=None, today=None, ed25519_verified=False):
         """Mark matching findings in place; return (suppressed_count, warnings).
 
         Raises BaselineError when the baseline is signed but cannot be
-        authenticated -- callers must then suppress nothing.
+        authenticated -- callers must then suppress nothing. ed25519_verified
+        is set by the caller after verifying a detached signature, so a
+        baseline that is signed that way is not warned about as unsigned.
         """
         today = today or date.today()
         warnings = []
 
         if self.hmac is not None:
             if not key:
-                raise BaselineError(
-                    "baseline is signed but TOKENWATCH_STATE_KEY is not set; "
-                    "refusing to suppress"
-                )
-            expected = compute_hmac(self.document, key)
-            if not hmac.compare_digest(self.hmac, expected):
-                raise BaselineError(
-                    "baseline HMAC does not match its document; refusing to suppress"
-                )
+                if ed25519_verified:
+                    # The HMAC is legacy/automation evidence. A verified
+                    # Ed25519 signature is stronger, so an uncheckable HMAC
+                    # field must not refuse an otherwise authenticated file.
+                    warnings.append(
+                        "baseline carries a legacy HMAC but TOKENWATCH_STATE_KEY "
+                        "is not set; the verified Ed25519 signature is "
+                        "authoritative and the HMAC was not checked"
+                    )
+                else:
+                    raise BaselineError(
+                        "baseline is signed but TOKENWATCH_STATE_KEY is not set; "
+                        "refusing to suppress"
+                    )
+            else:
+                expected = compute_hmac(self.document, key)
+                if not hmac.compare_digest(self.hmac, expected):
+                    raise BaselineError(
+                        "baseline HMAC does not match its document; refusing to suppress"
+                    )
 
         live = []
         for entry in self.entries:
@@ -282,7 +313,7 @@ class Baseline:
                     f"{entry['fingerprint'][:20]}... ({entry.get('path', '?')})"
                 )
 
-        if suppressed and self.hmac is None:
+        if suppressed and self.hmac is None and not ed25519_verified:
             warnings.append(
                 f"baseline is unsigned; {suppressed} finding(s) were suppressed "
                 f"by an attacker-writable allowlist. Sign it with "
@@ -292,18 +323,31 @@ class Baseline:
         return suppressed, warnings
 
 
-def load_baseline(path):
-    """Load and validate a baseline file. Raises BaselineError on any problem."""
+def read_baseline_bytes(path):
+    """Read a baseline file with a hard size bound (memory-DoS guard)."""
     path = Path(path)
     try:
-        raw = path.read_bytes()
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_BASELINE_BYTES + 1)
     except OSError as exc:
         raise BaselineError(f"cannot read {path}: {exc}") from exc
+    if len(raw) > MAX_BASELINE_BYTES:
+        raise BaselineError(
+            f"{path} exceeds the {MAX_BASELINE_BYTES}-byte baseline limit"
+        )
+    return raw
 
+
+def parse_baseline(raw, source="<baseline>"):
+    """Validate baseline bytes. Raises BaselineError on any problem.
+
+    Callers that also verify a detached signature pass the same `raw` bytes to
+    both, so the verified document and the applied document cannot differ.
+    """
     try:
         document = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BaselineError(f"{path} is not valid JSON: {exc}") from exc
+        raise BaselineError(f"{source} is not valid JSON: {exc}") from exc
 
     if not isinstance(document, dict):
         raise BaselineError("baseline must be a JSON object")
@@ -328,7 +372,12 @@ def load_baseline(path):
         if not isinstance(hmac_value, str) or not re.fullmatch(r"[0-9a-f]{64}", hmac_value):
             raise BaselineError("baseline.hmac must be a 64-character lowercase hex HMAC")
 
-    return Baseline(entries, hmac_value, str(path), document=document)
+    return Baseline(entries, hmac_value, str(source), document=document)
+
+
+def load_baseline(path):
+    """Load and validate a baseline file. Raises BaselineError on any problem."""
+    return parse_baseline(read_baseline_bytes(path), source=str(path))
 
 
 # ---------------------------------------------------------------------------
@@ -371,3 +420,49 @@ def sign_file(path, key=None):
     document = json.loads(path.read_bytes().decode("utf-8-sig"))
     document["hmac"] = compute_hmac(document, key)
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Ed25519 detached signatures (TW-I7)
+# ---------------------------------------------------------------------------
+
+def check_baseline_signature(path, baseline=None, data=None, allowed_signers=None,
+                             signer_identity=None, timeout=None,
+                             require_signature=False):
+    """Verify `<baseline>.sig` when present; return (warnings, signature).
+
+    Fail-closed policy: a signature that is present but cannot be verified
+    (missing trust anchor, bad signature, missing ssh-keygen) raises
+    BaselineSignatureError and callers must refuse to suppress anything.
+    With no signature, a configured allowed_signers warns (or refuses when
+    require_signature is set). A baseline authenticated only by the legacy
+    HMAC warns that Ed25519 is preferred (HMAC remains supported).
+
+    data, when given, is the exact baseline bytes the caller will parse; the
+    signature is verified against those bytes rather than a second read.
+    signature is the verified Path, or None; callers pass
+    `ed25519_verified=signature is not None` to Baseline.apply().
+    """
+    path = Path(path)
+    kwargs = {
+        "allowed_signers": allowed_signers,
+        "identity": signer_identity,
+        "require_signature": require_signature,
+    }
+    if data is not None:
+        kwargs["data"] = data
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        warnings, signature = check_detached_signature(path, **kwargs)
+    except SignatureError as exc:
+        raise BaselineSignatureError(str(exc)) from exc
+
+    has_hmac = baseline is not None and baseline.hmac is not None
+    if (signature is None and has_hmac and ssh_keygen_path() is not None):
+        warnings.append(
+            f"baseline {path} is authenticated only by the legacy HMAC; "
+            f"Ed25519 is preferred for durable verification "
+            f"(tokenwatch sign {path})"
+        )
+    return warnings, signature

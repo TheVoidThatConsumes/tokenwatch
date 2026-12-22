@@ -144,6 +144,40 @@ anything reported.
 **Pinned by:** `tests/test_ruleset.py::test_keyword_gating_requires_context_near_the_match`
 and `::test_keyword_window_is_bounded`.
 
+## Baseline and state signatures
+
+Baselines and `.tokenwatch_state` are ordinary repo files and therefore
+attacker-writable. Two authentication layers exist, both fail closed on any
+authentication failure:
+
+- **Ed25519 detached signatures (primary, TW-I7).** `.tokenwatch.baseline.sig`
+  and `.tokenwatch_state.sig` are OpenSSH signatures (namespace `file`) over
+  the exact file bytes, verified with `ssh-keygen -Y verify` against a
+  committed allowed_signers file (`--allowed-signers`,
+  `TOKENWATCH_ALLOWED_SIGNERS`, or `.github/allowed_signers`). The signed file
+  is read once with a hard size bound (the verified bytes are the bytes that
+  are parsed and applied), argv is fixed (no shell), and the subprocess has a
+  timeout. Signature paths are checked with lstat: a broken symlink or a
+  directory is refused, never treated as an absent signature. A signature
+  that is present but cannot be verified (wrong identity, modified bytes,
+  missing trust anchor, missing ssh-keygen) refuses the scan: nothing is
+  suppressed. For state, a missing signature with a configured trust anchor
+  is tampering (exit 1) so deleting `.sig` cannot downgrade the check; for
+  baselines it warns by default and `--require-signature` refuses it. The
+  generated workflow enforces this whenever the repo has an anchor.
+- **HMAC-SHA256 (legacy/automation).** `TOKENWATCH_STATE_KEY` authenticates
+  the baseline document and the workflow hash in state. It remains fully
+  supported, and HMAC-only files warn that Ed25519 is preferred, because
+  anyone holding the symmetric key can recompute the HMAC. When Ed25519 has
+  verified, an uncheckable HMAC field is advisory (warning), not a refusal.
+
+Residual risk: allowed_signers is itself a repo file. An attacker who can
+rewrite both the signed file and the trust anchor can substitute their own
+key, so the anchor's integrity depends on branch protection / required
+review, exactly like the workflow hash. An Ed25519 signature proves a file was
+signed by a key listed in the anchor -- not that the anchor is honest. HMAC
+keys must never be committed; after key loss or rotation, re-sign the files.
+
 ## Ruleset data
 
 Detection rules are declarative data (`tokenwatch/rules/*.json`), validated

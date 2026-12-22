@@ -7,14 +7,16 @@ Commands:
   rules [--json]                    list and validate the loaded detection ruleset
   init [--force]                     generate the GitHub Actions workflow file
   verify                             self-check the detection layers
+  sign <file> [--key PATH]            Ed25519 detached-sign a file (<file>.sig)
   verify-online <path> --yes         opt-in: check detected credentials against
                                      their issuer over the network (working tree
                                      only; --history is not supported)
 
 Exit codes:
   0  clean
-  1  findings present, or workflow tamper detected
-  2  invalid invocation / environment error (bad path, git missing, crash)
+  1  findings present, or workflow/state tamper detected
+  2  invalid invocation / environment error (bad path, git missing, crash,
+     a baseline signature that cannot be verified)
 
 Scan and report are read-only with respect to the target repository: they
 never generate workflows or write state. `init` (or scan --init-workflow) is
@@ -68,29 +70,69 @@ except ImportError:
 try:
     from tokenwatch.envelope import build_envelope
     from tokenwatch.scanner_core import decode_bytes, coverage_gap, ScanStats
-    from tokenwatch.baseline import load_baseline, BaselineError
+    from tokenwatch.baseline import (
+        parse_baseline, read_baseline_bytes,
+        BaselineError, BaselineSignatureError, check_baseline_signature,
+    )
     from tokenwatch.ruleset import RuleDataError, load_ruleset
+    from tokenwatch.signing import (
+        MAX_SIGNED_BYTES, SignatureError, check_detached_signature,
+        read_bounded, resolve_allowed_signers, sign_detached, signature_path,
+        ssh_keygen_path,
+    )
 except ImportError:
     from envelope import build_envelope
     from scanner_core import decode_bytes, coverage_gap, ScanStats
-    from baseline import load_baseline, BaselineError
+    from baseline import (
+        parse_baseline, read_baseline_bytes,
+        BaselineError, BaselineSignatureError, check_baseline_signature,
+    )
     from ruleset import RuleDataError, load_ruleset
+    from signing import (
+        MAX_SIGNED_BYTES, SignatureError, check_detached_signature,
+        read_bounded, resolve_allowed_signers, sign_detached, signature_path,
+        ssh_keygen_path,
+    )
 
 STATE_FILE = ".tokenwatch_state"
 STATE_KEY_ENV = "TOKENWATCH_STATE_KEY"
+ALLOWED_SIGNERS_FILE = ".github/allowed_signers"
 REQUIRED_ARGS = "scan . --history"   # exact command the workflow run: line must call
+STRICT_ARGS = (
+    f"scan . --history --allowed-signers {ALLOWED_SIGNERS_FILE} --require-signature"
+)
 
 # The workflow's scan step must be exactly one of:
 #   tokenwatch scan . --history
 #   python <path> scan . --history        (path may be quoted)
-# Anything else on a scan line (e.g. `... || true`, `...; exit 0`) is tampering.
-_SCAN_COMMAND_RE = re.compile(
-    r"""^(?:
+# ...or, when the repo has an allowed_signers anchor, the strict form with
+#   --allowed-signers .github/allowed_signers --require-signature
+# Anything else on a scan line (e.g. `... || true`, `...; exit 0`, or the
+# plain form when the anchor exists) is tampering.
+_SCAN_PREFIX = r"""(?:
         tokenwatch
         | python(?:3(?:\.\d+)?)?\s+(?:"[^"]+"|'[^']+'|\S+)
         | python(?:3(?:\.\d+)?)?\s+-m\s+tokenwatch(?:\.main)?
-    )\s+scan\s+\.\s+--history$""",
+    )\s+scan\s+\.\s+--history"""
+
+_SCAN_COMMAND_RE = re.compile(rf"^{_SCAN_PREFIX}$", re.VERBOSE)
+_SCAN_STRICT_COMMAND_RE = re.compile(
+    rf"^{_SCAN_PREFIX}\s+--allowed-signers\s+{re.escape(ALLOWED_SIGNERS_FILE)}"
+    rf"\s+--require-signature$",
     re.VERBOSE,
+)
+
+# In a repo with a trust anchor, the generated workflow must enforce it: the
+# scan requires signatures and the state signature must exist before the run.
+_STATE_SIGNATURE_STEP = """\
+      - name: require a signed state file
+        # The scan verifies .tokenwatch_state.sig; fail here with a clear
+        # message instead of deep inside the scan when it is missing.
+        run: test -s .tokenwatch_state.sig
+"""
+
+STRICT_SCAN_FLAGS = (
+    f" --allowed-signers {ALLOWED_SIGNERS_FILE} --require-signature"
 )
 
 
@@ -132,9 +174,9 @@ jobs:
 
       - name: install tokenwatch
         run: pip install {version_spec}
-
+{state_step}
       - name: run tokenwatch
-        run: tokenwatch scan . --history
+        run: tokenwatch scan . --history{scan_flags}
 """
 
 WORKFLOW_TEMPLATE_ZIP = """\
@@ -160,9 +202,10 @@ jobs:
         with:
           python-version: "3.12"
 
+{state_step}
       - name: run tokenwatch
         # path is shell-quoted and relative to repo root
-        run: python {entrypoint} scan . --history
+        run: python {entrypoint} scan . --history{scan_flags}
 """
 
 
@@ -244,6 +287,17 @@ def state_path(repo_root):
     return Path(repo_root) / STATE_FILE
 
 
+def parse_state(raw):
+    """Parse state bytes into (state_dict, problem); never raises on content."""
+    try:
+        state = json.loads(decode_bytes(raw))
+    except json.JSONDecodeError as exc:
+        return {}, f"state file is malformed: {exc}"
+    if not isinstance(state, dict):
+        return {}, f"state file has unexpected JSON type {type(state).__name__}"
+    return state, None
+
+
 def read_state(repo_root):
     """Return (state_dict, problem).
 
@@ -256,16 +310,10 @@ def read_state(repo_root):
     if not path.exists():
         return {}, "state file is missing"
     try:
-        raw = path.read_bytes()
-    except OSError as exc:
+        raw = read_bounded(path, MAX_SIGNED_BYTES, "state file")
+    except SignatureError as exc:
         return {}, f"state file is unreadable: {exc}"
-    try:
-        state = json.loads(decode_bytes(raw))
-    except json.JSONDecodeError as exc:
-        return {}, f"state file is malformed: {exc}"
-    if not isinstance(state, dict):
-        return {}, f"state file has unexpected JSON type {type(state).__name__}"
-    return state, None
+    return parse_state(raw)
 
 
 def save_state(repo_root, state):
@@ -303,13 +351,27 @@ def build_workflow_content(repo_root):
 
     Every interpolated value is shell-quoted with shlex.quote: the entrypoint
     is a filesystem path and must never be able to inject a second command.
+
+    When the repo has an allowed_signers trust anchor, the workflow enforces
+    it: --allowed-signers + --require-signature on the scan and a presence
+    check for .tokenwatch_state.sig. Without an anchor the plain command is
+    kept, because signature verification is impossible there.
     """
+    strict = (Path(repo_root) / ALLOWED_SIGNERS_FILE).is_file()
+    scan_flags = STRICT_SCAN_FLAGS if strict else ""
+    state_step = _STATE_SIGNATURE_STEP if strict else ""
     if is_pip_installed():
         return WORKFLOW_TEMPLATE_PIP.format(
-            version_spec=shlex.quote(_pinned_pip_spec())
+            version_spec=shlex.quote(_pinned_pip_spec()),
+            scan_flags=scan_flags,
+            state_step=state_step,
         ), None
     entrypoint = detect_entrypoint(repo_root)
-    return WORKFLOW_TEMPLATE_ZIP.format(entrypoint=shlex.quote(entrypoint)), entrypoint
+    return WORKFLOW_TEMPLATE_ZIP.format(
+        entrypoint=shlex.quote(entrypoint),
+        scan_flags=scan_flags,
+        state_step=state_step,
+    ), entrypoint
 
 
 def generate_workflow(repo_root):
@@ -337,6 +399,26 @@ def generate_workflow(repo_root):
         state.pop("hmac_algorithm", None)
 
     save_state(repo_root, state)
+
+    # A detached signature covers the previous state bytes. Keeping it would
+    # make the next scan fail closed for a deliberate re-init, so drop it and
+    # tell the maintainer to re-sign. (Absence is only a warning; an
+    # attacker-writable signature could be deleted anyway.)
+    stale_sig = signature_path(state_path(repo_root))
+    if stale_sig.exists():
+        try:
+            stale_sig.unlink()
+            print(
+                f"warning: removed stale signature {stale_sig.name}; re-sign "
+                f"with 'tokenwatch sign {STATE_FILE}'",
+                file=sys.stderr,
+            )
+        except OSError as exc:
+            print(
+                f"warning: could not remove stale signature {stale_sig}: {exc}; "
+                f"re-sign with 'tokenwatch sign {STATE_FILE}'",
+                file=sys.stderr,
+            )
     return wf_path
 
 
@@ -347,12 +429,14 @@ def _run_command(line):
     return stripped[len("run:"):].strip()
 
 
-def check_workflow_integrity(repo_root):
+def check_workflow_integrity(repo_root, allowed_signers=None,
+                             signer_identity=None):
     """Inspect the workflow without writing anything.
 
     Returns (warnings, tampered). A missing workflow is 'not configured'
     (warning, not tamper). A missing/invalid state file, a hash mismatch, a
-    bad HMAC, or a weakened/absent scan command is tampering.
+    bad HMAC, an unverifiable Ed25519 state signature, or a weakened/absent
+    scan command is tampering.
     """
     wf_path = workflow_path(repo_root)
     if not wf_path.exists():
@@ -367,7 +451,47 @@ def check_workflow_integrity(repo_root):
         return ([f"workflow file is unreadable: {exc}"], True)
     content = decode_bytes(data)
 
-    state, problem = read_state(repo_root)
+    state_file = state_path(repo_root)
+    state_raw = None
+    if not state_file.exists():
+        state, problem = {}, "state file is missing"
+    else:
+        try:
+            # One bounded read: the bytes parsed here are the bytes the
+            # signature is verified over (no TOCTOU window).
+            state_raw = read_bounded(state_file, MAX_SIGNED_BYTES, "state file")
+        except SignatureError as exc:
+            state, problem = {}, f"state file is unreadable: {exc}"
+        else:
+            state, problem = parse_state(state_raw)
+
+    if state_raw is not None:
+        # Ed25519 is the durable check; the HMAC below stays for automation
+        # and legacy repos. A present-but-unverifiable signature fails closed
+        # exactly like a modified workflow.
+        signers = resolve_allowed_signers(allowed_signers, root=repo_root)
+        try:
+            sig_warnings, state_sig = check_detached_signature(
+                state_file, data=state_raw, allowed_signers=signers,
+                identity=signer_identity,
+                # Deleting .sig must not downgrade tamper to a warning: with a
+                # trust anchor configured the signature is required.
+                require_signature=signers is not None,
+            )
+        except SignatureError as exc:
+            warnings.append(
+                f"{STATE_FILE} Ed25519 signature could not be verified: {exc}"
+            )
+            tampered = True
+        else:
+            warnings.extend(sig_warnings)
+            if (state_sig is None and state.get("workflow_hmac")
+                    and ssh_keygen_path() is not None):
+                warnings.append(
+                    f"{STATE_FILE} is authenticated only by the legacy HMAC; "
+                    f"Ed25519 is preferred for durable verification "
+                    f"(tokenwatch sign {STATE_FILE})"
+                )
     if problem:
         warnings.append(
             f"{problem} — cannot verify workflow integrity. Deleting or "
@@ -411,7 +535,12 @@ def check_workflow_integrity(repo_root):
 
     run_commands = [c for c in (_run_command(l) for l in content.splitlines()) if c]
     scan_commands = [c for c in run_commands if "scan" in c]
-    exact = [c for c in scan_commands if _SCAN_COMMAND_RE.match(c)]
+    # A repo with a trust anchor must run the strict form; accepting the plain
+    # form there would let an attacker delete signatures and downgrade.
+    anchor_present = (Path(repo_root) / ALLOWED_SIGNERS_FILE).exists()
+    expected_re = _SCAN_STRICT_COMMAND_RE if anchor_present else _SCAN_COMMAND_RE
+    expected_args = STRICT_ARGS if anchor_present else REQUIRED_ARGS
+    exact = [c for c in scan_commands if expected_re.match(c)]
     weakened = [c for c in scan_commands if c not in exact]
 
     if not scan_commands:
@@ -423,15 +552,16 @@ def check_workflow_integrity(repo_root):
     else:
         if not exact:
             warnings.append(
-                f"no workflow run: line calls exactly '{REQUIRED_ARGS}' — "
+                f"no workflow run: line calls exactly '{expected_args}' — "
                 f"the scan step may have been weakened or removed\n"
                 + "\n".join(f"  current: {c}" for c in scan_commands)
             )
             tampered = True
         if weakened:
             warnings.append(
-                "workflow scan step contains extra shell operators/arguments "
-                "(e.g. '|| true') and no longer gates the build:\n"
+                "workflow scan step contains extra/unexpected shell operators "
+                "or arguments (e.g. '|| true', or the unsigned form while an "
+                "allowed_signers anchor exists) and no longer gates the build:\n"
                 + "\n".join(f"  weakened: {c}" for c in weakened)
             )
             tampered = True
@@ -629,11 +759,19 @@ def _baseline_path(args):
     return candidate if candidate.exists() else None
 
 
-def _apply_baseline_if_any(outcome, args, warnings, path=None, stats=None):
+def _apply_baseline_if_any(outcome, args, warnings, path=None, stats=None,
+                          allowed_signers=None, signer_identity=None,
+                          require_signature=False):
     """Apply the baseline (if any) to outcome.findings in place.
 
     Any baseline problem fails closed: nothing is suppressed and a
     non-scored coverage gap is added so the gate cannot pass silently.
+
+    A present-but-unverifiable Ed25519 signature is stronger than that: it is
+    a hard refusal (UsageError -> exit 2, with a coverage-gap envelope under
+    --json), because the allowlist cannot be trusted at all. The file is read
+    once: the bytes that are verified are the bytes that are parsed and
+    applied (no TOCTOU between verification and suppression).
 
     When stats is given, each accepted finding is credited to its detector so
     accepted/reported can be read per detector.
@@ -643,9 +781,23 @@ def _apply_baseline_if_any(outcome, args, warnings, path=None, stats=None):
     if path is None:
         return
     try:
-        baseline = load_baseline(path)
+        raw = read_baseline_bytes(path)
+        baseline = parse_baseline(raw, source=str(path))
+        try:
+            sig_warnings, ed25519_sig = check_baseline_signature(
+                path, baseline=baseline, data=raw,
+                allowed_signers=allowed_signers,
+                signer_identity=signer_identity,
+                require_signature=require_signature,
+            )
+        except BaselineSignatureError as exc:
+            raise UsageError(
+                f"baseline signature check failed ({path}): {exc}"
+            ) from exc
+        warnings.extend(sig_warnings)
         suppressed, baseline_warnings = baseline.apply(
             outcome.findings, key=os.environ.get(STATE_KEY_ENV),
+            ed25519_verified=ed25519_sig is not None,
         )
     except BaselineError as exc:
         warnings.append(f"baseline not applied ({path}): {exc}")
@@ -715,7 +867,8 @@ def _emit_failure(args, exc, exit_code, stats=None):
     return exit_code
 
 
-def _check_workflow(repo_root, warnings, init_workflow=False):
+def _check_workflow(repo_root, warnings, init_workflow=False,
+                    allowed_signers=None, signer_identity=None):
     """Shared read-only integrity check for scan/report. Returns tampered."""
     if init_workflow:
         try:
@@ -723,7 +876,10 @@ def _check_workflow(repo_root, warnings, init_workflow=False):
             warnings.append(f"generated workflow at {wf}")
         except OSError as exc:
             warnings.append(f"could not generate workflow: {exc}")
-    integrity_warnings, tampered = check_workflow_integrity(repo_root)
+    integrity_warnings, tampered = check_workflow_integrity(
+        repo_root, allowed_signers=allowed_signers,
+        signer_identity=signer_identity,
+    )
     warnings.extend(integrity_warnings)
     if tampered:
         print_tamper_warnings(integrity_warnings)
@@ -737,11 +893,18 @@ def cmd_scan(args):
     try:
         validate_target(args.path, history=args.history)
         repo_root = find_repo_root(Path(args.path))
+        signing_root = repo_root or Path(args.path)
+        allowed_signers = resolve_allowed_signers(
+            getattr(args, "allowed_signers", None), root=signing_root,
+        )
+        signer_identity = getattr(args, "signer_identity", None)
         warnings = []
         tampered = False
         if repo_root:
             tampered = _check_workflow(
                 repo_root, warnings, init_workflow=args.init_workflow,
+                allowed_signers=allowed_signers,
+                signer_identity=signer_identity,
             )
         baseline_path = _baseline_path(args)
         outcome = run_scan(
@@ -751,7 +914,12 @@ def cmd_scan(args):
             stats=stats,
         )
         warnings.extend(outcome.warnings)
-        _apply_baseline_if_any(outcome, args, warnings, baseline_path, stats=stats)
+        _apply_baseline_if_any(
+            outcome, args, warnings, baseline_path, stats=stats,
+            allowed_signers=allowed_signers,
+            signer_identity=signer_identity,
+            require_signature=getattr(args, "require_signature", False),
+        )
     except (UsageError, GitError, OSError, RuntimeError) as exc:
         return _emit_failure(args, exc, 2)
     except Exception as exc:  # never leak a traceback / empty stdout under --json
@@ -780,10 +948,19 @@ def cmd_report(args):
     try:
         validate_target(args.path)
         repo_root = find_repo_root(Path(args.path))
+        signing_root = repo_root or Path(args.path)
+        allowed_signers = resolve_allowed_signers(
+            getattr(args, "allowed_signers", None), root=signing_root,
+        )
+        signer_identity = getattr(args, "signer_identity", None)
         warnings = []
         tampered = False
         if repo_root:
-            tampered = _check_workflow(repo_root, warnings)
+            tampered = _check_workflow(
+                repo_root, warnings,
+                allowed_signers=allowed_signers,
+                signer_identity=signer_identity,
+            )
         baseline_path = _baseline_path(args)
         outcome = run_scan(
             args.path, args.history,
@@ -792,7 +969,12 @@ def cmd_report(args):
             stats=stats,
         )
         warnings.extend(outcome.warnings)
-        _apply_baseline_if_any(outcome, args, warnings, baseline_path, stats=stats)
+        _apply_baseline_if_any(
+            outcome, args, warnings, baseline_path, stats=stats,
+            allowed_signers=allowed_signers,
+            signer_identity=signer_identity,
+            require_signature=getattr(args, "require_signature", False),
+        )
     except (UsageError, GitError, OSError, RuntimeError) as exc:
         print(f"tokenwatch: error: {exc}", file=sys.stderr)
         return 2
@@ -885,6 +1067,9 @@ def cmd_init(args):
         print(f'  entrypoint : python "{entrypoint}" scan . --history')
     else:
         print(f"  entrypoint : tokenwatch scan . --history  (pip install)")
+    if (Path(repo_root) / ALLOWED_SIGNERS_FILE).is_file():
+        print(f"  signed state: the workflow requires {STATE_FILE}.sig")
+        print(f"               run 'tokenwatch sign {STATE_FILE}' before pushing")
     print(f"  next steps : git add {wf_path.relative_to(repo_root)} {STATE_FILE}")
     print("               git commit -m 'add tokenwatch CI workflow'")
     print("               git push")
@@ -905,6 +1090,21 @@ def show_diff(existing_text, new_text):
         return
     for line in diff[2:]:  # skip --- / +++ header lines
         print(f"  {line}")
+
+
+def cmd_sign(args):
+    """Create an Ed25519 detached signature with ssh-keygen (TW-I7).
+
+    Never prints key material: only the signature path and the identity used
+    by ssh-keygen's own (public) messages.
+    """
+    try:
+        sig_path = sign_detached(args.file, key=args.key)
+    except SignatureError as exc:
+        print(f"tokenwatch: error: {exc}", file=sys.stderr)
+        return 2
+    print(f"tokenwatch: signature written to {sig_path}")
+    return 0
 
 
 def cmd_verify_online(args):
@@ -1038,6 +1238,17 @@ def build_parser():
     scan_p.add_argument("--baseline", metavar="PATH", default=None,
                         help="baseline/allowlist JSON of accepted findings "
                              "(default: .tokenwatch.baseline in the scanned path, if present)")
+    scan_p.add_argument("--allowed-signers", metavar="PATH", default=None,
+                        help="allowed_signers file used to verify Ed25519 signatures on the "
+                             "baseline/state (default: $TOKENWATCH_ALLOWED_SIGNERS, else "
+                             ".github/allowed_signers in the repo if present)")
+    scan_p.add_argument("--signer-identity", metavar="PRINCIPAL", default=None,
+                        help="principal to verify signatures for (default: first principal "
+                             "in the allowed_signers file)")
+    scan_p.add_argument("--require-signature", action="store_true",
+                        help="refuse an unsigned baseline instead of warning when an "
+                             "allowed_signers file is configured (the generated CI "
+                             "workflow uses this)")
     scan_p.add_argument("--stats", action="store_true",
                         help="collect per-detector detection statistics and add them to "
                              "the output (precision proxy = accepted/reported; acceptance "
@@ -1053,6 +1264,16 @@ def build_parser():
                           help="explicitly allow ignore patterns to hide history paths")
     report_p.add_argument("--baseline", metavar="PATH", default=None,
                           help="baseline/allowlist JSON of accepted findings")
+    report_p.add_argument("--allowed-signers", metavar="PATH", default=None,
+                          help="allowed_signers file used to verify Ed25519 signatures on the "
+                               "baseline/state (default: $TOKENWATCH_ALLOWED_SIGNERS, else "
+                               ".github/allowed_signers in the repo if present)")
+    report_p.add_argument("--signer-identity", metavar="PRINCIPAL", default=None,
+                          help="principal to verify signatures for (default: first principal "
+                               "in the allowed_signers file)")
+    report_p.add_argument("--require-signature", action="store_true",
+                          help="refuse an unsigned baseline instead of warning when an "
+                               "allowed_signers file is configured")
     report_p.add_argument("--stats", action="store_true",
                           help="collect per-detector detection statistics and add them to "
                                "the summary and the written report JSON")
@@ -1070,6 +1291,22 @@ def build_parser():
 
     verify_p = subparsers.add_parser("verify", help="confirm tokenwatch is working in this environment")
     verify_p.set_defaults(func=cmd_verify)
+
+    sign_p = subparsers.add_parser(
+        "sign",
+        help="create an Ed25519 detached signature (<file>.sig) with ssh-keygen",
+        description="Sign a file's exact bytes with OpenSSH (namespace 'file'). "
+                    "Used for .tokenwatch.baseline and .tokenwatch_state; the "
+                    "key is never printed.",
+    )
+    sign_p.add_argument("file", help="file to sign (e.g. .tokenwatch.baseline)")
+    sign_p.add_argument(
+        "--key", metavar="PATH", default=None,
+        help="signing key: a private key path, or a .pub whose private key is "
+             "held by ssh-agent (default: the first of ~/.ssh/id_ed25519.pub, "
+             "id_ecdsa.pub, id_rsa.pub)",
+    )
+    sign_p.set_defaults(func=cmd_sign)
 
     online_p = subparsers.add_parser(
         "verify-online",
