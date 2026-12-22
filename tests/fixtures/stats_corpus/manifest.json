@@ -1,0 +1,90 @@
+{
+  "description": "Labeled fixture corpus for --stats precision pinning (TW-I3). Credential material is stored as fragments and assembled at test time so this repository's own self-scan stays clean. `expect` maps a detector key (see scanner_core.detector_for_finding) to tp (a real credential) or fp (reported, but not a credential). `prefix`/`encode` compose the scanned text: prefix + encode(join(parts)).",
+  "cases": [
+    {
+      "name": "pattern-aws-key-tp",
+      "parts": ["key = \"", "AKIA", "ABCDEFGHIJKLMNOP", "\"\n"],
+      "expect": {"pattern:AWS Access Key ID": "tp"}
+    },
+    {
+      "name": "pattern-aws-example-fp",
+      "parts": ["# documented example: ", "AKIA", "IOSFODNN7EXAMPLE", "\n"],
+      "expect": {"pattern:AWS Access Key ID": "fp"}
+    },
+    {
+      "name": "pattern-github-pat-tp",
+      "parts": ["token = \"", "ghp_", "a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2", "\"\n"],
+      "expect": {"pattern:GitHub Personal Access Token": "tp"}
+    },
+    {
+      "name": "pattern-db-dsn-tp",
+      "parts": ["db = \"", "postgresql://", "admin", ":", "hunter2", "@db.internal:5432/prod", "\"\n"],
+      "expect": {"pattern:Database Connection String": "tp"}
+    },
+    {
+      "name": "pattern-jwt-example-fp",
+      "parts": ["sample = \"", "eyJhbGciOiJIUzI1", "NiIsInR5cCI6", "IkpXVCJ9", ".", "eyJzdWIiOiIxMjM0", "NTY3ODkwIn0", ".", "dozjgNryP4J3jVmNHl0", "w5N_XgL0n3I9PlFU", "P0THsR8U", "\"\n"],
+      "expect": {"pattern:JWT Structure": "fp"}
+    },
+    {
+      "name": "assignment-secret-tp",
+      "parts": ["DB_PASSWORD=", "xK9m", "Q2pL8", "vN4wR7", "tY1zA5bC3dE", "\n"],
+      "expect": {"assignment": "tp"}
+    },
+    {
+      "name": "assignment-sentinel-fp",
+      "parts": ["pass", "word = \"", "0123", "4567", "89ab", "cdef", "0123", "4567", "89ab", "cdef", "\"\n"],
+      "expect": {"assignment": "fp"}
+    },
+    {
+      "name": "entropy-random-tp",
+      "parts": ["val = \"", "xK9m", "Q2pL8", "vN4wR7", "tY1zA5bC3dE", "\"\n"],
+      "expect": {"entropy": "tp"}
+    },
+    {
+      "name": "entropy-identifier-fp",
+      "parts": ["id = \"", "a1B2c3D4e5", "F6g7H8i9J0", "\"\n"],
+      "expect": {"entropy": "fp"}
+    },
+    {
+      "name": "composite-aws-tp",
+      "parts": ["AWS_ACCESS_KEY_ID=", "AKIA", "ABCDEFGHIJKLMNOP", "\nAWS_SECRET_ACCESS_KEY=", "AbCd", "1234123412341234123412341234123412341234", "\n"],
+      "expect": {"composite:AWS Access Key Pair": "tp"}
+    },
+    {
+      "name": "composite-aws-placeholder-fp",
+      "parts": ["AWS_ACCESS_KEY_ID=", "AKIA", "ABCDEFGHIJKLMNOP", "\nAWS_SECRET_ACCESS_KEY=", "changeme", "changemechangemechangemechangemechangem", "\n"],
+      "expect": {"composite:AWS Access Key Pair": "fp"}
+    },
+    {
+      "name": "composite-github-tp",
+      "parts": ["GITHUB_TOKEN=", "ghp_", "a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2", "\n"],
+      "expect": {"composite:GitHub Token Pair": "tp"}
+    },
+    {
+      "name": "decoding-base64-tp",
+      "prefix": "blob = ",
+      "parts": ["key = \"", "AKIA", "ABCDEFGHIJKLMNOP", "\""],
+      "encode": "base64",
+      "expect": {"decoding": "tp"}
+    },
+    {
+      "name": "decoding-base64-fp",
+      "prefix": "blob = ",
+      "parts": ["pass", "word = \"", "xK9m", "Q2pL8", "vN4wR7", "tY1zA5bC3dE", "\""],
+      "encode": "base64",
+      "expect": {"decoding": "fp"}
+    }
+  ],
+  "expected_precision": {
+    "assignment": 0.5,
+    "composite:AWS Access Key Pair": 0.5,
+    "composite:GitHub Token Pair": 1.0,
+    "decoding": 0.5,
+    "entropy": 0.5,
+    "pattern:AWS Access Key ID": 0.5,
+    "pattern:Database Connection String": 1.0,
+    "pattern:GitHub Personal Access Token": 1.0,
+    "pattern:JWT Structure": 0.0
+  }
+}

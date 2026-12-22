@@ -157,9 +157,15 @@ def to_envelope_finding(f, subtype_counters):
     return envelope_finding
 
 
-def build_envelope(findings, repo, baseline_commit=None, warnings=None):
+def build_envelope(findings, repo, baseline_commit=None, warnings=None, stats=None):
     """Convert internal finding dicts into a finding-envelope.schema.json-
-    conformant report dict."""
+    conformant report dict.
+
+    stats, when given (a scanner_core.ScanStats, or an already-built dict),
+    is attached as an extra top-level `stats` object. The schema allows
+    additional top-level properties, and omitting the argument leaves the
+    envelope exactly as before.
+    """
     subtype_counters = {}
     # stable order: severity rank, then file, then line — keeps id numbering
     # deterministic across runs on unchanged input, which matters for diffing.
@@ -193,4 +199,6 @@ def build_envelope(findings, repo, baseline_commit=None, warnings=None):
         envelope["baseline_commit"] = baseline_commit
     if warnings:
         envelope["warnings"] = list(warnings)
+    if stats is not None:
+        envelope["stats"] = stats.as_dict() if hasattr(stats, "as_dict") else stats
     return envelope

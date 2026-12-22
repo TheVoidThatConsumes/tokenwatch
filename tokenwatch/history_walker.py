@@ -351,13 +351,18 @@ def _rebase_path(git_path, prefix):
     return path[len(prefix):]
 
 
-def scan_history(root, timeout=HISTORY_SCAN_TIMEOUT_SECONDS, allow_ignored=False):
+def scan_history(root, timeout=HISTORY_SCAN_TIMEOUT_SECONDS, allow_ignored=False,
+                 stats=None):
     """Scan every commit's changed files for secrets.
 
     Returns HistoryScanResult(findings, warnings). Findings are tagged with
     commit sha + file path. Coverage gaps (shallow clone, unreadable blob,
     oversized blob, timeout, ignore-hidden history) are findings with
     non_scored=True so the suite gate fails closed.
+
+    stats, when given, is a scanner_core.ScanStats collector. Each unique blob
+    is scanned once (memoized by object id), so history counters describe
+    unique blobs, not every commit a blob appears in.
     """
     root = Path(root)
     if shutil.which("git") is None:
@@ -463,7 +468,7 @@ def scan_history(root, timeout=HISTORY_SCAN_TIMEOUT_SECONDS, allow_ignored=False
                     if is_binary_content_bytes(data):
                         blob_outcomes.put(blob_sha, ("skipped", ()))
                         continue
-                    results = tuple(scan_text(decode_bytes(data)))
+                    results = tuple(scan_text(decode_bytes(data), stats=stats))
                     blob_outcomes.put(blob_sha, ("scanned", results))
                     outcome = ("scanned", results)
 

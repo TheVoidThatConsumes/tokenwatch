@@ -63,11 +63,11 @@ except ImportError:
 
 try:
     from tokenwatch.envelope import build_envelope
-    from tokenwatch.scanner_core import decode_bytes, coverage_gap
+    from tokenwatch.scanner_core import decode_bytes, coverage_gap, ScanStats
     from tokenwatch.baseline import load_baseline, BaselineError
 except ImportError:
     from envelope import build_envelope
-    from scanner_core import decode_bytes, coverage_gap
+    from scanner_core import decode_bytes, coverage_gap, ScanStats
     from baseline import load_baseline, BaselineError
 
 STATE_FILE = ".tokenwatch_state"
@@ -471,11 +471,14 @@ def is_suppressed(finding, scan_root):
 
 
 def run_scan(path, history, allow_ignored_history=False,
-             timeout=HISTORY_SCAN_TIMEOUT_SECONDS):
+             timeout=HISTORY_SCAN_TIMEOUT_SECONDS, stats=None):
     """Scan the working tree (and optionally history), returning ScanOutcome.
 
     Working-tree and history findings share one path base (relative to the
     scanned root), so the dedupe key is meaningful across both.
+
+    stats, when given, is a scanner_core.ScanStats collector filled in place
+    (candidate/rejection counters from every layer, plus reported findings).
     """
     warnings = []
     gaps = []
@@ -489,16 +492,20 @@ def run_scan(path, history, allow_ignored_history=False,
         elif reason == "unreadable":
             gaps.append(coverage_gap(rel.as_posix(), "file could not be read"))
 
-    findings = [
-        f for f in scan_directory(path, on_skip=on_skip)
-        if not is_suppressed(f, path)
-    ]
+    findings = []
+    for f in scan_directory(path, on_skip=on_skip, stats=stats):
+        if is_suppressed(f, path):
+            if stats is not None:
+                stats.discard(f, "inline-suppressed")
+            continue
+        findings.append(f)
     findings.extend(gaps)
 
     if history:
         if is_git_repo(path):
             result = scan_history(
                 path, timeout=timeout, allow_ignored=allow_ignored_history,
+                stats=stats,
             )
             # Dedupe secrets already reported from the working tree, using the
             # exact secret hash (not the lossy redacted display match).
@@ -517,6 +524,8 @@ def run_scan(path, history, allow_ignored_history=False,
                 if twin is None:
                     findings.append(f)
                     continue
+                if stats is not None:
+                    stats.discard(f, "deduped-history-twin")
                 # Keep the history blob identity on the surviving working-tree
                 # twin so a baseline entry written for the immutable history
                 # blob still matches it.
@@ -544,7 +553,39 @@ def print_findings(findings, path, out=sys.stdout):
         print(f"  {f['severity'].upper():6} {f['file']}:{f['line']}{commit_tag}{accepted_tag}  {f['label']}  {match}", file=out)
 
 
-def write_report(findings, path):
+def print_stats(stats, out=None):
+    """Human-readable per-detector summary for --stats."""
+    out = out or sys.stdout
+    data = stats.as_dict()
+    print(
+        "\ntokenwatch stats  (precision proxy = accepted/reported; acceptance "
+        "is human review, not ground truth)",
+        file=out,
+    )
+    print(
+        f"  {'detector':52} {'cand':>5} {'rep':>4} {'acc':>4} {'proxy':>6}  rejections",
+        file=out,
+    )
+    for detector, entry in data["detectors"].items():
+        proxy = "-" if entry["precision_proxy"] is None else f"{entry['precision_proxy']:.2f}"
+        rejections = ", ".join(
+            f"{reason}={count}" for reason, count in entry.get("rejections", {}).items()
+        )
+        print(
+            f"  {detector:52} {entry['candidates']:>5} {entry['reported']:>4} "
+            f"{entry['accepted']:>4} {proxy:>6}  {rejections}",
+            file=out,
+        )
+    totals = data["totals"]
+    proxy = "-" if totals["precision_proxy"] is None else f"{totals['precision_proxy']:.2f}"
+    print(
+        f"  {'total':52} {totals['candidates']:>5} {totals['reported']:>4} "
+        f"{totals['accepted']:>4} {proxy:>6}",
+        file=out,
+    )
+
+
+def write_report(findings, path, stats=None):
     """Write a report with a collision-proof name using an atomic replace.
 
     Returns the report path. Raises OSError if the target is unwritable;
@@ -566,6 +607,8 @@ def write_report(findings, path):
         "finding_count": len(findings),
         "findings": findings,
     }
+    if stats is not None:
+        report["stats"] = stats.as_dict()
     _atomic_write(report_path, json.dumps(report, indent=2).encode("utf-8"))
     print(f"\nreport saved to {report_path}")
     return report_path
@@ -580,11 +623,14 @@ def _baseline_path(args):
     return candidate if candidate.exists() else None
 
 
-def _apply_baseline_if_any(outcome, args, warnings, path=None):
+def _apply_baseline_if_any(outcome, args, warnings, path=None, stats=None):
     """Apply the baseline (if any) to outcome.findings in place.
 
     Any baseline problem fails closed: nothing is suppressed and a
     non-scored coverage gap is added so the gate cannot pass silently.
+
+    When stats is given, each accepted finding is credited to its detector so
+    accepted/reported can be read per detector.
     """
     if path is None:
         path = _baseline_path(args)
@@ -605,6 +651,10 @@ def _apply_baseline_if_any(outcome, args, warnings, path=None):
     warnings.extend(baseline_warnings)
     if suppressed:
         warnings.append(f"{suppressed} finding(s) suppressed by baseline")
+    if stats is not None:
+        for finding in outcome.findings:
+            if finding.get("baseline_suppressed"):
+                stats.accept(finding)
 
 
 def _gates(findings):
@@ -631,10 +681,18 @@ def validate_target(path_str, history=False):
         raise UsageError("git is required for --history but was not found on PATH")
 
 
-def _emit_failure(args, exc, exit_code):
+def _emit_failure(args, exc, exit_code, stats=None):
     """Never leave --json callers with empty stdout: emit a valid envelope
-    carrying the failure as a coverage gap, and exit non-zero (TW-02)."""
+    carrying the failure as a coverage gap, and exit non-zero (TW-02).
+
+    When --stats was requested the collector gathered so far travels with the
+    failure envelope too (an empty one if the scan never started).
+    """
     path = getattr(args, "path", ".")
+    if stats is None:
+        stats = getattr(args, "_stats", None)
+    if stats is None and getattr(args, "stats", False):
+        stats = ScanStats()
     if isinstance(exc, UsageError):
         message = str(exc)
     else:
@@ -645,7 +703,8 @@ def _emit_failure(args, exc, exit_code):
             ".", f"scan could not complete: {message}",
             label="Scan failed", severity="high",
         )
-        envelope = build_envelope([gap], path, warnings=[f"scan failed: {message}"])
+        envelope = build_envelope([gap], path, warnings=[f"scan failed: {message}"],
+                                  stats=stats)
         print(json.dumps(envelope, indent=2))
     return exit_code
 
@@ -667,6 +726,8 @@ def _check_workflow(repo_root, warnings, init_workflow=False):
 
 def cmd_scan(args):
     json_mode = args.json
+    stats = ScanStats() if getattr(args, "stats", False) else None
+    args._stats = stats  # so failure envelopes can carry what was collected
     try:
         validate_target(args.path, history=args.history)
         repo_root = find_repo_root(Path(args.path))
@@ -681,9 +742,10 @@ def cmd_scan(args):
             args.path, args.history,
             allow_ignored_history=args.allow_ignored_history,
             timeout=args.timeout,
+            stats=stats,
         )
         warnings.extend(outcome.warnings)
-        _apply_baseline_if_any(outcome, args, warnings, baseline_path)
+        _apply_baseline_if_any(outcome, args, warnings, baseline_path, stats=stats)
     except (UsageError, GitError, OSError, RuntimeError) as exc:
         return _emit_failure(args, exc, 2)
     except Exception as exc:  # never leak a traceback / empty stdout under --json
@@ -692,12 +754,15 @@ def cmd_scan(args):
     if json_mode:
         # stdout carries ONLY the JSON envelope — the contract the suite's
         # aggregate step depends on.
-        envelope = build_envelope(outcome.findings, args.path, warnings=warnings)
+        envelope = build_envelope(outcome.findings, args.path, warnings=warnings,
+                                  stats=stats)
         print(json.dumps(envelope, indent=2))
     else:
         for w in warnings:
             print(f"tokenwatch: warning: {w}", file=sys.stderr)
         print_findings(outcome.findings, args.path)
+        if stats is not None:
+            print_stats(stats)
 
     # exit 1 if gating findings OR workflow tampering; accepted findings do
     # not gate but stay visible in the output above
@@ -705,6 +770,7 @@ def cmd_scan(args):
 
 
 def cmd_report(args):
+    stats = ScanStats() if getattr(args, "stats", False) else None
     try:
         validate_target(args.path)
         repo_root = find_repo_root(Path(args.path))
@@ -717,9 +783,10 @@ def cmd_report(args):
             args.path, args.history,
             allow_ignored_history=args.allow_ignored_history,
             timeout=args.timeout,
+            stats=stats,
         )
         warnings.extend(outcome.warnings)
-        _apply_baseline_if_any(outcome, args, warnings, baseline_path)
+        _apply_baseline_if_any(outcome, args, warnings, baseline_path, stats=stats)
     except (UsageError, GitError, OSError, RuntimeError) as exc:
         print(f"tokenwatch: error: {exc}", file=sys.stderr)
         return 2
@@ -727,8 +794,10 @@ def cmd_report(args):
     for w in warnings:
         print(f"tokenwatch: warning: {w}", file=sys.stderr)
     print_findings(outcome.findings, args.path)
+    if stats is not None:
+        print_stats(stats)
     try:
-        write_report(outcome.findings, args.path)
+        write_report(outcome.findings, args.path, stats=stats)
     except OSError as exc:
         # a read-only checkout must not turn a scan into a crash
         print(f"tokenwatch: warning: could not write report: {exc}", file=sys.stderr)
@@ -902,6 +971,10 @@ def build_parser():
     scan_p.add_argument("--baseline", metavar="PATH", default=None,
                         help="baseline/allowlist JSON of accepted findings "
                              "(default: .tokenwatch.baseline in the scanned path, if present)")
+    scan_p.add_argument("--stats", action="store_true",
+                        help="collect per-detector detection statistics and add them to "
+                             "the output (precision proxy = accepted/reported; acceptance "
+                             "is human review, not ground truth)")
     scan_p.set_defaults(func=cmd_scan)
 
     report_p = subparsers.add_parser("report", help="scan and export findings to reports/")
@@ -913,6 +986,9 @@ def build_parser():
                           help="explicitly allow ignore patterns to hide history paths")
     report_p.add_argument("--baseline", metavar="PATH", default=None,
                           help="baseline/allowlist JSON of accepted findings")
+    report_p.add_argument("--stats", action="store_true",
+                          help="collect per-detector detection statistics and add them to "
+                               "the summary and the written report JSON")
     report_p.set_defaults(func=cmd_report)
 
     init_p = subparsers.add_parser("init", help="generate the GitHub Actions workflow file")
@@ -941,6 +1017,7 @@ def main(argv=None):
             )
             envelope = build_envelope(
                 [gap], ".", warnings=["scan failed: invalid command line"],
+                stats=ScanStats() if "--stats" in argv else None,
             )
             print(json.dumps(envelope, indent=2))
         raise

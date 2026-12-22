@@ -76,6 +76,153 @@ def coverage_gap(file, description, label="Scan coverage gap", severity="medium"
 
 
 # ---------------------------------------------------------------------------
+# Detection statistics (TW-I3)
+# ---------------------------------------------------------------------------
+# Per-detector counters for tuning precision from real runs. Collection is
+# opt-in: every layer takes an optional `stats` collector and does nothing
+# extra when it is None, so default scans are byte-for-byte unchanged.
+#
+# Definitions:
+#   candidates -- items the detector examined (regex matches, quoted entropy
+#                 candidates, pairing strong halves, decode outcomes)
+#   reported   -- findings that survived into the scan result
+#   accepted   -- reported findings a baseline accepted (human review)
+#
+# Invariant: for every detector bucket,
+#     candidates == reported + sum(rejections.values())
+# Each candidate is counted exactly once, at the point its outcome is known:
+# it either becomes a reported finding or is rejected with a named reason.
+# A decode attempt that yields several findings counts one candidate per
+# finding; an attempt that yields none counts one candidate plus a rejection.
+#
+# accepted/reported is a *proxy* for precision: acceptance is a reviewer's
+# decision, not ground truth, so a detector can only be as honest as its
+# baseline. It is null (not 0.0) until something has been accepted, so an
+# unreviewed detector is never scored as a false positive.
+
+STATS_NOTE = (
+    "precision is a proxy: accepted/reported from baseline review (human), "
+    "null until a finding is accepted; not ground truth"
+)
+
+
+def detector_for_finding(finding):
+    """Stable detector key for a finding: layer[:label].
+
+    Decoded findings are attributed to the decoding layer as a whole (their
+    label carries the decode chain), and entropy findings share one key
+    because their label embeds a score that changes run to run.
+    """
+    label = finding.get("label", "")
+    layer = finding.get("layer", "unknown")
+    if " [decoded: " in label:
+        return "decoding"
+    if layer in ("entropy", "assignment"):
+        return layer
+    return f"{layer}:{label}"
+
+
+class ScanStats:
+    """Bounded per-detector counters for one scan (TW-I3).
+
+    Buckets are created lazily and their keys are fixed detector/rejection
+    names defined in this module, so memory stays constant regardless of the
+    input size. Counters are plain integers; nothing stores matched text.
+    """
+
+    def __init__(self):
+        self._detectors = {}
+
+    def _bucket(self, detector):
+        bucket = self._detectors.get(detector)
+        if bucket is None:
+            bucket = self._detectors[detector] = {
+                "candidates": 0,
+                "reported": 0,
+                "accepted": 0,
+                "rejections": Counter(),
+            }
+        return bucket
+
+    def candidate(self, detector, count=1):
+        if count > 0:
+            self._bucket(detector)["candidates"] += count
+
+    def rejection(self, detector, reason, count=1):
+        if count > 0:
+            self._bucket(detector)["rejections"][reason] += count
+
+    def report(self, finding):
+        self._bucket(detector_for_finding(finding))["reported"] += 1
+
+    def accept(self, finding):
+        self._bucket(detector_for_finding(finding))["accepted"] += 1
+
+    def discard(self, finding, reason):
+        """Undo a reported count for a finding a later stage dropped.
+
+        Inline suppression (and the history/working-tree twin dedupe) happens
+        after scanning, so without this a detector would look credited for a
+        finding the user never sees. The rejection replaces the reported count,
+        keeping the candidates == reported + rejections invariant.
+        """
+        bucket = self._bucket(detector_for_finding(finding))
+        if bucket["reported"] > 0:
+            bucket["reported"] -= 1
+            bucket["rejections"][reason] += 1
+
+    @staticmethod
+    def _precision(reported, accepted):
+        # None (not 0.0) without review evidence: nothing reported, or
+        # nothing accepted yet. 0.0 would claim a false positive that was
+        # never actually reviewed.
+        if not reported or not accepted:
+            return None
+        return round(accepted / reported, 4)
+
+    def unbalanced(self):
+        """Detector buckets violating candidates == reported + rejections."""
+        problems = {}
+        for detector, bucket in self._detectors.items():
+            rejected = sum(bucket["rejections"].values())
+            if bucket["candidates"] != bucket["reported"] + rejected:
+                problems[detector] = {
+                    "candidates": bucket["candidates"],
+                    "reported": bucket["reported"],
+                    "rejections": rejected,
+                }
+        return problems
+
+    def as_dict(self):
+        """JSON-ready snapshot: sorted detectors, fixed keys, bounded size."""
+        detectors = {}
+        for detector in sorted(self._detectors):
+            bucket = self._detectors[detector]
+            entry = {
+                "candidates": bucket["candidates"],
+                "reported": bucket["reported"],
+                "accepted": bucket["accepted"],
+                "precision_proxy": self._precision(
+                    bucket["reported"], bucket["accepted"]),
+            }
+            if bucket["rejections"]:
+                entry["rejections"] = dict(sorted(bucket["rejections"].items()))
+            detectors[detector] = entry
+        totals = {
+            "candidates": sum(b["candidates"] for b in self._detectors.values()),
+            "reported": sum(b["reported"] for b in self._detectors.values()),
+            "accepted": sum(b["accepted"] for b in self._detectors.values()),
+        }
+        totals["precision_proxy"] = self._precision(
+            totals["reported"], totals["accepted"])
+        return {
+            "note": STATS_NOTE,
+            "detectors": detectors,
+            "totals": totals,
+        }
+
+
+# ---------------------------------------------------------------------------
 # Layer 1: pattern matching
 # ---------------------------------------------------------------------------
 # Each entry: (label, compiled regex, severity)
@@ -155,11 +302,13 @@ def _identity_text(label, match, text):
     return match.group(0)
 
 
-def scan_patterns(text):
+def scan_patterns(text, stats=None):
     """Return list of finding dicts for every pattern match in text."""
     findings = []
     for label, pattern, severity in PATTERNS:
         for m in pattern.finditer(text):
+            if stats is not None:
+                stats.candidate(f"pattern:{label}")
             line_no = text.count("\n", 0, m.start()) + 1
             findings.append({
                 "label": label,
@@ -336,7 +485,7 @@ def _pair_nearest(strong, weak):
             yield s, best[1]
 
 
-def scan_composites(text):
+def scan_composites(text, stats=None):
     """Pair related signals into one finding (TW-I2).
 
     Returns (findings, coverage) where coverage is a _CompositeCoverage:
@@ -357,11 +506,15 @@ def scan_composites(text):
     spans = []
     emitted = set()
 
-    def emit(label, display, material, line, half_lines, half_spans, half_hashes):
+    def emit(detector, label, display, material, line, half_lines, half_spans, half_hashes):
         if len(findings) >= _COMPOSITE_MAX_FINDINGS:
+            if stats is not None:
+                stats.rejection(detector, "cap-reached")
             return
         identity = match_sha256("\x1f".join(material))
         if identity in emitted:
+            if stats is not None:
+                stats.rejection(detector, "duplicate-identity")
             return
         emitted.add(identity)
         findings.append({
@@ -378,14 +531,22 @@ def scan_composites(text):
 
     # AWS: access key ID + a 40-char secret assigned to aws_secret_access_key.
     # The secret is the conclusive half, so the finding points at its line.
+    aws_detector = "composite:AWS Access Key Pair"
     aws_keys = _collect((_AWS_KEY_ID_RE,), text)
     aws_secrets = _collect((_AWS_SECRET_ASSIGN_RE,), text, value_group="secret")
-    for secret_item, key_item in _pair_nearest(aws_secrets, aws_keys):
+    aws_pairs = list(_pair_nearest(aws_secrets, aws_keys))
+    if stats is not None:
+        stats.candidate(aws_detector, len(aws_secrets))
+        stats.rejection(aws_detector, "no-context-in-range", len(aws_secrets) - len(aws_pairs))
+    for secret_item, key_item in aws_pairs:
         secret_span = _full_secret_value_span(text, secret_item)
         if _overlaps(_span(key_item), secret_span):
+            if stats is not None:
+                stats.rejection(aws_detector, "overlapping-halves")
             continue  # key-id-shaped run inside the secret value: not a pair
         key_id = key_item[2]
         emit(
+            aws_detector,
             "AWS Access Key Pair",
             f"{_redact(key_id)} / {_redact(secret_item[2])}",
             (key_id, text[secret_span[0]:secret_span[1]]),
@@ -399,12 +560,19 @@ def scan_composites(text):
     # conclusive half, so the finding points at its line. The context is
     # normalized (GITHUB_TOKEN, AUTHORIZATION, ...) so reformatting the
     # assignment does not change the fingerprint.
+    github_detector = "composite:GitHub Token Pair"
     github_tokens = _collect(_GITHUB_TOKEN_RES, text)
     github_contexts = _collect((_GITHUB_CONTEXT_RE,), text, value_group="context")
-    for token_item, context_item in _pair_nearest(github_tokens, github_contexts):
+    github_pairs = list(_pair_nearest(github_tokens, github_contexts))
+    if stats is not None:
+        stats.candidate(github_detector, len(github_tokens))
+        stats.rejection(github_detector, "no-context-in-range",
+                        len(github_tokens) - len(github_pairs))
+    for token_item, context_item in github_pairs:
         token_text = token_item[2]
         role = re.sub(r"[-_]", "_", context_item[2]).upper()
         emit(
+            github_detector,
             "GitHub Token Pair",
             f"{_redact(token_text)} in {role}",
             (token_text, role),
@@ -447,28 +615,43 @@ _ASSIGNMENT_IGNORE_VALUES = {
 }
 
 
-def scan_assignments(text):
+def scan_assignments(text, stats=None):
     """Keyword=value hits, including unquoted values, gated by entropy."""
     findings = []
+    detector = "assignment"
+
+    def reject(reason):
+        if stats is not None:
+            stats.rejection(detector, reason)
+
     for m in _ASSIGNMENT_RE.finditer(text):
+        if stats is not None:
+            stats.candidate(detector)
         bare = m.group("bare")
         lower = bare.lower()
         if lower in _ASSIGNMENT_IGNORE_VALUES:
+            reject("placeholder-value")
             continue
         if lower.startswith(_ASSIGNMENT_IGNORE_PREFIXES):
+            reject("code-reference")
             continue
         if bare.isdigit():
+            reject("numeric-value")
             continue
         if set(bare) == {"x"} or set(bare) == {"*"}:
+            reject("masked-value")
             continue
         if (not any(ch.isdigit() for ch in bare)
                 and (_CAMEL_IDENTIFIER_RE.match(bare) or _DOTTED_IDENTIFIER_RE.match(bare))):
+            reject("identifier")
             continue  # getElementById / config.password, not a literal secret
         if text[m.end():m.end() + 1] == "(":
+            reject("function-call")
             continue  # function call, not a literal value
         # Context is already strong (keyword = value), so do not require
         # multiple character classes here; just require secret-like entropy.
         if shannon_entropy(bare) < entropy_threshold(bare):
+            reject("below-entropy-threshold")
             continue
         line_no = text.count("\n", 0, m.start()) + 1
         findings.append({
@@ -565,16 +748,27 @@ def _character_classes(s):
     return sum(bool(re.search(p, s)) for p in (r"[a-z]", r"[A-Z]", r"[0-9]"))
 
 
-def scan_entropy(text):
+def scan_entropy(text, stats=None):
     """Return findings for high-entropy quoted strings not caught elsewhere."""
     findings = []
+    detector = "entropy"
+
+    def reject(reason):
+        if stats is not None:
+            stats.rejection(detector, reason)
+
     for m in CANDIDATE_RE.finditer(text):
+        if stats is not None:
+            stats.candidate(detector)
         candidate = m.group(1)
         if _PATH_LIKE_RE.search(candidate):
+            reject("path-like")
             continue  # file/module path, not a secret
         if _INTEGRITY_HASH_RE.match(candidate):
+            reject("integrity-hash")
             continue  # SRI integrity hash, not a secret
         if _UUID_RE.match(candidate):
+            reject("uuid")
             continue  # identifier, not a credential
         is_hex = bool(_HEX_RE.match(candidate))
         is_base32 = bool(_BASE32_RE.match(candidate))
@@ -584,13 +778,16 @@ def scan_entropy(text):
             # "Content-Type", "getElementById" and "America/Los_Angeles" quiet.
             if (not any(ch.isdigit() for ch in candidate)
                     and not (set(candidate) & _SECRET_SYMBOLS)):
+                reject("no-digit-no-symbol")
                 continue
         if is_hex and _CHECKSUM_CONTEXT_RE.search(text[max(0, m.start() - 48):m.start()]):
+            reject("checksum-context")
             continue  # sha1/sha256/etag/commit-id style digest
         # Random secrets mix character classes; a long lowercase word does not.
         # Without this, alphabet-aware thresholds flag things like
         # "abcdefghijklmnopqrst" (all unique, one class).
         if _character_classes(candidate) < 2:
+            reject("single-character-class")
             continue
         score = shannon_entropy(candidate)
         if score >= entropy_threshold(candidate):
@@ -603,6 +800,8 @@ def scan_entropy(text):
                 "line": line_no,
                 "layer": "entropy",
             })
+        else:
+            reject("below-threshold")
     return findings
 
 
@@ -758,7 +957,7 @@ def _wrapped_stream(text):
         yield offset, "base64", joined, _decode_base64
 
 
-def _decoded_candidates(text):
+def _decoded_candidates(text, stats=None):
     """Yield (chain_name, offset, decoded_text) in document order, lazily.
 
     Document order matters: the attempt budget is global, so a secret on
@@ -771,14 +970,20 @@ def _decoded_candidates(text):
             *streams, key=lambda item: item[0]):
         decoded = decode(raw)
         if not decoded or decoded.strip() == raw.strip():
+            if stats is not None:
+                stats.candidate("decoding")
+                stats.rejection("decoding", "unchanged-or-empty")
             continue
         if (_printable_ratio(decoded) < 0.5
                 and not _PRINTABLE_RUN_RE.search(decoded)):
+            if stats is not None:
+                stats.candidate("decoding")
+                stats.rejection("decoding", "binary-payload")
             continue  # binary payload with no intact text run at all
         yield name, offset, decoded
 
 
-def _scan_layers(text):
+def _scan_layers(text, stats=None):
     """Run the direct layers on a text blob, dedupe per line.
 
     Composite pairing runs first and supersedes the single findings for its
@@ -791,21 +996,37 @@ def _scan_layers(text):
     Returns (findings, covered_hashes): the hashes are the single findings a
     composite replaced, so scan_decoded can suppress a decoded lone half.
     """
-    composite_hits, coverage = scan_composites(text)
+    composite_hits, coverage = scan_composites(text, stats=stats)
     pattern_hits = []
-    for finding in scan_patterns(text):
+    for finding in scan_patterns(text, stats=stats):
         span = finding.pop("_span")
         if any(_overlaps(span, half) for half in coverage.spans):
+            if stats is not None:
+                stats.rejection(f"pattern:{finding['label']}", "superseded-by-composite")
             continue
         pattern_hits.append(finding)
-    assignment_hits = scan_assignments(text)
-    entropy_hits = scan_entropy(text)
+    assignment_hits = scan_assignments(text, stats=stats)
+    entropy_hits = scan_entropy(text, stats=stats)
 
     claimed_lines = set(coverage.lines)
     claimed_lines.update(f["line"] for f in pattern_hits)
-    assignment_hits = [f for f in assignment_hits if f["line"] not in claimed_lines]
+    kept_assignments = []
+    for finding in assignment_hits:
+        if finding["line"] in claimed_lines:
+            if stats is not None:
+                stats.rejection("assignment", "deduped-line")
+        else:
+            kept_assignments.append(finding)
+    assignment_hits = kept_assignments
     claimed_lines |= {f["line"] for f in assignment_hits}
-    entropy_hits = [f for f in entropy_hits if f["line"] not in claimed_lines]
+    kept_entropy = []
+    for finding in entropy_hits:
+        if finding["line"] in claimed_lines:
+            if stats is not None:
+                stats.rejection("entropy", "deduped-line")
+        else:
+            kept_entropy.append(finding)
+    entropy_hits = kept_entropy
 
     return (
         composite_hits + pattern_hits + assignment_hits + entropy_hits,
@@ -823,6 +1044,11 @@ def _scan_decoded_content(decoded):
     opaque by nature and the entropy heuristic on it is a false-positive
     surface (e.g. a base64 JSON id field), while pattern and assignment hits
     keep the strong signals.
+
+    No stats collector is passed to the inner layers on purpose: all work
+    performed while rescanning decoded content belongs to the `decoding`
+    detector, so inner detectors are never credited with candidates whose
+    findings are booked to decoding.
     """
     if _printable_ratio(decoded) >= _DECODE_PRINTABLE_RATIO:
         contents = [decoded]
@@ -837,7 +1063,7 @@ def _scan_decoded_content(decoded):
     return found
 
 
-def scan_decoded(text, direct_findings, covered_hashes=()):
+def scan_decoded(text, direct_findings, covered_hashes=(), stats=None):
     """Rescan base64/hex/percent-decoded content, bounded (TW-I1).
 
     Breadth-first so the shallowest encoding wins, deduped by secret identity
@@ -846,6 +1072,10 @@ def scan_decoded(text, direct_findings, covered_hashes=()):
     reported pair does not reappear. The attempt budget is charged only for
     unique content, in document order, and an oversized decode is truncated
     to the remaining budget (never dropped whole).
+
+    Stats: every candidate ends in exactly one outcome. A decode that yields
+    findings counts one candidate per finding; one that yields none counts one
+    candidate plus a rejection (truncated, duplicate-finding or no-finding).
     """
     direct_hashes = {f["match_sha256"] for f in direct_findings}
     direct_hashes.update(covered_hashes)
@@ -862,16 +1092,28 @@ def scan_decoded(text, direct_findings, covered_hashes=()):
         content, chain, depth, outer_line = frontier[head]
         head += 1
         if depth >= DECODE_MAX_DEPTH:
+            if stats is not None:
+                stats.candidate("decoding")
+                stats.rejection("decoding", "depth-limit")
             continue
-        for name, offset, decoded in _decoded_candidates(content):
+        for name, offset, decoded in _decoded_candidates(content, stats=stats):
             if decoded in seen_content:
+                if stats is not None:
+                    stats.candidate("decoding")
+                    stats.rejection("decoding", "duplicate-content")
                 continue  # duplicates cost nothing
             seen_content.add(decoded)
             attempts += 1
             if attempts > _DECODE_MAX_CANDIDATES:
+                if stats is not None:
+                    stats.candidate("decoding")
+                    stats.rejection("decoding", "attempt-budget")
                 return findings
             remaining = _DECODE_MAX_TOTAL - total_decoded
             if remaining < _DECODE_MIN_LEN:
+                if stats is not None:
+                    stats.candidate("decoding")
+                    stats.rejection("decoding", "byte-budget")
                 return findings
             truncated = len(decoded) > remaining
             if truncated:
@@ -881,23 +1123,49 @@ def scan_decoded(text, direct_findings, covered_hashes=()):
             line = outer_line
             if line is None:
                 line = text.count("\n", 0, offset) + 1
+            new_findings = 0
+            duplicates = 0
             for f in _scan_decoded_content(decoded):
                 if f["match_sha256"] in direct_hashes or f["match_sha256"] in emitted:
+                    duplicates += 1
                     continue
                 inner = dict(f)
                 inner["label"] = f"{f['label']} [decoded: {'->'.join(new_chain)}]"
                 inner["line"] = line
                 emitted.add(f["match_sha256"])
                 findings.append(inner)
+                new_findings += 1
                 if len(findings) >= _DECODE_MAX_FINDINGS:
-                    return findings
+                    break
+            if stats is not None:
+                if new_findings:
+                    # Each emitted finding is one candidate's outcome; a
+                    # truncated or capped decode adds no extra rejection.
+                    stats.candidate("decoding", new_findings)
+                else:
+                    stats.candidate("decoding")
+                    stats.rejection(
+                        "decoding",
+                        "truncated" if truncated
+                        else ("duplicate-finding" if duplicates else "no-finding"),
+                    )
+            if len(findings) >= _DECODE_MAX_FINDINGS:
+                return findings
             if truncated:
                 return findings
             frontier.append((decoded, new_chain, depth + 1, line))
     return findings
 
 
-def scan_text(text):
+def scan_text(text, stats=None):
     """Run all layers on a text blob, dedupe overlapping hits per line."""
-    direct, covered_hashes = _scan_layers(text)
-    return direct + scan_decoded(text, direct, covered_hashes)
+    direct, covered_hashes = _scan_layers(text, stats=stats)
+    findings = direct + scan_decoded(text, direct, covered_hashes, stats=stats)
+    if stats is not None:
+        # Reported is counted from what survives this scan. Callers that
+        # dedupe afterwards can end up with fewer findings than reported:
+        # the history walker reports a repeated secret once, while each
+        # unique blob was scanned (and counted) separately.
+        for finding in findings:
+            stats.report(finding)
+    return findings

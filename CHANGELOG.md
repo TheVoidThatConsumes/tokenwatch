@@ -31,6 +31,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   to the context do not change it. Pairing is nearest-half in line order, so
   reordering lines can re-pair halves and change a pair's fingerprint.
   Standalone tokens and lone key IDs keep their existing detections.
+- **TW-I3**: opt-in detection statistics. `scan --stats` and
+  `report --stats` collect per-detector counters (candidates examined,
+  findings reported, findings accepted by the baseline) plus rejection
+  reasons for the pattern/assignment/entropy/composite/decoding layers, and
+  print a readable summary. With `--json` the same data is added as a
+  top-level `stats` object (the shared envelope schema allows additional
+  top-level properties, and failure envelopes carry it too); without the
+  flag the output is unchanged. Counters partition exactly:
+  `candidates == reported + sum(rejections)` per detector, and decoded-content
+  work is attributed only to `decoding`. The `precision_proxy` field is
+  `accepted / reported`, `null` until a finding is accepted, and is
+  documented as a proxy, since acceptance is human baseline review, not
+  ground truth. Collection is bounded (fixed detector/rejection keys, no
+  matched text). A labeled fixture corpus (`tests/fixtures/stats_corpus/`)
+  pins per-detector precision in `tests/test_stats.py`.
 
 ## [0.8.1] — 2026-12-22
 

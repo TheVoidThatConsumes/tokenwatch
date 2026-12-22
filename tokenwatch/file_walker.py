@@ -233,9 +233,12 @@ def iter_scannable_files(root, on_skip=None):
             yield fpath
 
 
-def scan_directory(root, on_skip=None):
+def scan_directory(root, on_skip=None, stats=None):
     """Walk root, scan every eligible file, return findings with file paths
-    attached (scanner_core findings only carry line numbers)."""
+    attached (scanner_core findings only carry line numbers).
+
+    stats, when given, is a scanner_core.ScanStats collector filled in place.
+    """
     root = Path(root)
     all_findings = []
 
@@ -251,7 +254,7 @@ def scan_directory(root, on_skip=None):
             continue
 
         blob_sha = git_blob_sha(data)
-        findings = scan_text(decode_bytes(data))
+        findings = scan_text(decode_bytes(data), stats=stats)
         for f in findings:
             f["file"] = rel.as_posix()
             f["blob"] = blob_sha

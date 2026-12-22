@@ -102,6 +102,13 @@ tokenwatch scan . --history --json
 tokenwatch report . --history
 ```
 
+**Collect per-detector detection statistics** (opt-in; output is unchanged without it):
+
+```
+tokenwatch scan . --stats
+tokenwatch scan . --json --stats
+```
+
 **Check the exit code when scripting:**
 
 ```
@@ -247,6 +254,37 @@ Warning semantics:
 The same `TOKENWATCH_STATE_KEY` also authenticates the workflow hash in `.tokenwatch_state`, so one secret covers both. Rotate by re-running `sign_file` (and `init --force` for the workflow state) with the new key.
 
 See `docs/baseline-examples/gossamer-suite.tokenwatch.baseline.json` for a real entry accepting a fake PEM fixture in gossamer-suite.
+
+## Detection statistics (TW-I3)
+
+`--stats` turns on per-detector counters so precision can be tuned from real runs instead of guesswork. It is opt-in: without the flag the output is exactly what it was before.
+
+```
+tokenwatch scan . --stats          # readable table after the findings
+tokenwatch scan . --json --stats   # adds a top-level "stats" object to the envelope
+tokenwatch report . --stats        # table + stats in the written report JSON
+```
+
+Each detector is keyed as `pattern:<label>` (one per pattern), `assignment`, `entropy`, `composite:<rule>` or `decoding`, and carries:
+
+- `candidates` — items the detector examined (regex matches, quoted entropy candidates, pairing halves, decode outcomes),
+- `reported` — findings that survived into the scan result,
+- `accepted` — reported findings a baseline accepted (only non-zero with `--baseline`),
+- `precision_proxy` — `accepted / reported`, or `null` when either side is zero,
+- `rejections` — where the other candidates went, e.g. entropy's `path-like`, `uuid`, `checksum-context`, `single-character-class`, `below-threshold`; the assignment layer's placeholder/identifier/entropy reasons; `superseded-by-composite` and `deduped-line` for findings folded into a stronger one; decoding's `binary-payload`, `duplicate-content`, `no-finding`, `attempt-budget`.
+
+The counters partition exactly: for every detector, `candidates == reported + sum(rejections)`. Each candidate ends in exactly one outcome, either a reported finding or a named rejection. A decode attempt that yields several findings counts one candidate per finding; one that yields none counts one candidate plus a rejection.
+
+All work performed while rescanning decoded content is attributed to `decoding`; the inner pattern/assignment/composite layers do not increment their own counters in that scope, so a per-detector proxy is never inflated by work that is really decoding.
+
+**`precision_proxy` is a proxy, not ground truth.** The numerator is baseline acceptance, which is a human review decision: a detector can only look as precise as its reviewers are honest. It is `null` (never `0.0`) until at least one finding has been accepted, because an unreviewed detector has no evidence against it. Use it to compare detectors across runs and to spot candidates that never get accepted, not as a correctness score.
+
+Notes:
+
+- The `stats` object is an additional top-level envelope property, which `finding-envelope.schema.json` permits (`additionalProperties: true`); no shared-schema change is needed.
+- Counters are bounded: buckets exist only for detectors that did something, rejection reasons are fixed strings, and nothing stores matched text.
+- History scans count each unique blob once (blobs are memoized by object id) while the history walker reports a repeated secret only once, so on `--history` runs `reported` can exceed the final finding list. Treat the proxy as a conservative lower bound there.
+- `tests/fixtures/stats_corpus/` is a small labeled corpus (true/false positives per detector, assembled from fragments); `tests/test_stats.py` computes precision from it and pins the values, so a detector regression changes the numbers.
 
 ## What gets skipped
 
