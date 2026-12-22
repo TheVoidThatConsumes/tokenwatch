@@ -12,7 +12,7 @@ Secrets leak into repositories constantly, usually by accident: a developer hard
 
 Five detection layers, run together on every file:
 
-- **Pattern matching** — regex signatures for known secret formats: AWS access keys, GitHub tokens (`ghp_`, `ghs_`, `gho_`, fine-grained `github_pat_`), GitLab runner registration tokens (`GR1348`), Stripe live keys, JWT structure, PEM private key headers, database connection strings, Slack tokens, generic bearer tokens and API key assignments.
+- **Pattern matching** — declarative regex rules for known secret formats, loaded from data (`tokenwatch/rules/*.json`, TW-I5): AWS access keys, GitHub tokens (`ghp_`, `ghs_`, `gho_`, fine-grained `github_pat_`), GitLab runner registration tokens (`GR1348`) and PATs (`glpat-`), Stripe live keys, JWT structure, PEM private key headers, database connection strings, Slack tokens and webhook URLs, generic bearer tokens and API key assignments, plus curated provider shapes from the gitleaks catalog (Age, Anthropic, Databricks, DigitalOcean, npm, PyPI, SendGrid, Shopify, Square, HashiCorp Vault, Postman, Sentry, and context-gated Twilio keys). Rules may require a keyword near the match and may carry a reviewed allowlist.
 - **Assignment scanning** — keyword/value pairs such as `DB_PASSWORD=...`, including **unquoted** `.env`-style values, gated by entropy so placeholders like `changeme` or `os.getenv(...)` are not reported.
 - **Entropy scoring** — a secondary signal for high-randomness strings that don't match any known pattern. The threshold is alphabet-aware: a 64-character hex secret tops out at 4.0 bits/char and could never reach a fixed 4.5 threshold, so the bar scales with each candidate's alphabet and length (capped at 4.5). File and module paths, UUIDs, and integrity hashes are filtered out before scoring.
 - **Recursive decoding** (TW-I1) — base64 (including URL-safe and wrapped/MIME blocks), hex and percent-encoded runs are decoded and rescanned by the pattern and assignment layers, up to 3 levels deep, because a secret is often hidden one encoding deep. Entropy is not re-run on decoded content (deliberately opaque data would only add noise). Depth, candidate count, decoded size and emitted findings are all capped; mostly-binary decodes contribute only their printable runs; a finding is attributed to the line of the outer blob and labeled with its decode chain (e.g. `[decoded: base64->percent]`).
@@ -40,6 +40,11 @@ your-project/
     __init__.py
     _version.py
     scanner_core.py
+    ruleset.py
+    rules/
+      core.json
+      curated.json
+      PROVENANCE.md
     file_walker.py
     history_walker.py
     envelope.py
@@ -108,6 +113,13 @@ tokenwatch report . --history
 ```
 tokenwatch scan . --stats
 tokenwatch scan . --json --stats
+```
+
+**List the loaded detection ruleset** (id, severity, source and label; validates the data first):
+
+```
+tokenwatch rules
+tokenwatch rules --json
 ```
 
 **Check the exit code when scripting:**
@@ -292,6 +304,46 @@ Notes:
 - Counters are bounded: buckets exist only for detectors that did something, rejection reasons are fixed strings, and nothing stores matched text.
 - History scans count each unique blob once (blobs are memoized by object id) while the history walker reports a repeated secret only once, so on `--history` runs `reported` can exceed the final finding list. Treat the proxy as a conservative lower bound there.
 - `tests/fixtures/stats_corpus/` is a small labeled corpus (true/false positives per detector, assembled from fragments); `tests/test_stats.py` computes precision from it and pins the values, so a detector regression changes the numbers.
+
+## Detection ruleset (TW-I5)
+
+Pattern rules are declarative data, not code: `tokenwatch/rules/core.json`
+holds tokenwatch's original table and `tokenwatch/rules/curated.json` holds
+rules adapted from the maintained [gitleaks](https://github.com/gitleaks/gitleaks)
+catalog (`master` at `5f6ec56`, MIT). Per-rule provenance, the upstream
+revision and the license note are in
+[tokenwatch/rules/PROVENANCE.md](tokenwatch/rules/PROVENANCE.md). Both files
+are validated and compiled when tokenwatch starts.
+
+Each rule has an `id`, `label`, `regex`, `severity`, `source`, and optional
+`keywords` and `allowlist`:
+
+- **Keyword gating** — when `keywords` is set, a match only counts if one of
+  the words appears within 64 characters of it (case-insensitive). The Twilio
+  rule needs `twilio` nearby because `SK` + 32 hex is otherwise just noise.
+- **Per-rule allowlist** — reviewed exceptions, either exact values or
+  anchored regexes, each with a mandatory `reason`. A match that hits the
+  allowlist is dropped; with `--stats` it is counted under that rule as an
+  `allowlisted` rejection (a gated-out match is `keyword-missing`). Regex
+  entries must match the whole matched text (`fullmatch`), so an entry never
+  suppresses a substring or a longer value; a deliberately broad regex is
+  still a broad suppression and is reviewed as such.
+
+Validation is strict and fails closed: wrong types, unknown fields,
+duplicate ids or labels (stats keys are label-based), a regex that does not
+compile, over-long fields, or more than 256 rules abort with a clear
+`RuleDataError` instead of scanning with a partial ruleset.
+
+```
+tokenwatch rules          # table: id, severity, source, label
+tokenwatch rules --json   # same data as JSON; no regex internals
+```
+
+Rules are trusted configuration, not scanned input. Every pattern is
+length-capped and the curated additions use short, anchored shapes with
+bounded repetition; keyword windows and allowlist checks are bounded too.
+Python's `re` engine has no timeout, so ReDoS is a review concern for new
+rules rather than something validation can prove away.
 
 ## Online verification (TW-I4) — opt-in, sends secrets
 

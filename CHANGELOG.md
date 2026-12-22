@@ -59,6 +59,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   exit code is 1 when any credential is invalid and 0 otherwise. Providers are
   one small table, so adding one is a single entry. Stdlib only (urllib), and
   the module is imported lazily so the offline scan path is unchanged.
+- **TW-I5**: declarative ruleset with per-rule allowlists. The pattern table
+  moved out of code into `tokenwatch/rules/*.json`: rule id, label, regex,
+  severity, optional keyword context, optional allowlist entries (exact value
+  or whole-match `fullmatch` regex, each with a mandatory reason) and a
+  provenance source.
+  The ruleset is validated strictly and compiled at import; duplicate ids or
+  labels, malformed regexes, wrong types, unknown fields, over-long fields and
+  more than 256 rules fail closed with a clear `RuleDataError` instead of
+  scanning with a partial ruleset. It was broadened with 15 curated rules
+  adapted from the gitleaks default configuration (MIT; pinned revision in
+  `tokenwatch/rules/PROVENANCE.md`): Age, Anthropic, Databricks,
+  DigitalOcean, GitLab PAT, npm, PyPI, SendGrid, Shopify, Square, HashiCorp
+  Vault, Postman, Sentry, Slack webhook and context-gated Twilio keys.
+  Matches that hit a rule allowlist are dropped and counted as an
+  `allowlisted` rejection under `--stats`; keyword-gated rules count
+  `keyword-missing`. The new `tokenwatch rules [--json]` command lists
+  id/label/severity/source (never regex internals) and re-validates the
+  on-disk data. Every existing detection and test is preserved.
 
 ## [0.8.1] — 2026-12-22
 

@@ -22,6 +22,7 @@ be an explicit decision: update this section and its test together.
 | L2 | Values with no digit and none of `+=$` (including separator-only `_ - / .`) are filtered as identifiers | `test_all_letter_mixed_case_value_is_treated_as_identifier` |
 | L3 | Hex values in checksum/digest/etag/commit context are skipped by the entropy layer | `test_hex_in_digest_context_is_skipped_but_assignment_still_catches` |
 | L4 | `hmac`/`hash` metadata is treated as a digest | `test_hmac_metadata_is_treated_as_digest` |
+| L5 | Context-gated rules only report when a keyword appears within 64 chars of the match | `test_keyword_gating_requires_context_near_the_match` |
 
 ### L1. Generic quoted tokens shorter than 20 characters
 
@@ -115,3 +116,38 @@ provider patterns, and baseline review.
 
 **Pinned by:** `tests/test_detection_limits.py::test_hmac_metadata_is_treated_as_digest`
 and `tests/test_baseline.py::test_signed_baseline_verifies_and_tamper_fails`.
+
+### L5. Context-gated rules require a nearby keyword
+
+**Behavior:** a rule that declares `keywords` (TW-I5; currently only
+`twilio-api-key`) reports a regex match only when one of its keywords appears
+within 64 characters of the match, case-insensitively. The Twilio rule matches
+`SK` followed by 32 hex characters, which on its own is far too generic, so it
+requires `twilio` nearby.
+
+**Why it exists:** without context, `SK` + 32 hex collides with ordinary
+identifiers, hashes and test data. A bounded keyword window is the cheapest
+way to require provider context without an entropy threshold per rule.
+
+**What an attacker could exploit:** a real Twilio key pasted in a file that
+never mentions "twilio" within the window is not reported by that rule.
+
+**Compensating layers:** assignment-context detection for secret-named
+fields, entropy scoring, the other provider patterns, and baseline review of
+anything reported.
+
+**Pinned by:** `tests/test_ruleset.py::test_keyword_gating_requires_context_near_the_match`
+and `::test_keyword_window_is_bounded`.
+
+## Ruleset data
+
+Detection rules are declarative data (`tokenwatch/rules/*.json`), validated
+strictly at startup: types, unique ids and labels, compilable regexes, bounded
+field lengths and a cap of 256 rules. Invalid data fails closed rather than
+scanning with a partial ruleset. Per-rule allowlists are reviewed exceptions
+that require a mandatory reason and are matched exactly or by *fullmatch*
+regex, so an entry never suppresses a substring or a longer value (a
+deliberately broad regex is still a broad suppression and is reviewed as
+such). Third-party rule provenance (source, revision, license) is recorded in
+`tokenwatch/rules/PROVENANCE.md`; ReDoS considerations for rule regexes are
+documented there too.

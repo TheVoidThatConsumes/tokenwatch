@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "age-secret-key",
+      "label": "Age Secret Key",
+      "regex": "\\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\\b",
+      "severity": "high",
+      "source": "gitleaks",
+      "allowlist": [
+        {
+          "regex": "AGE-SECRET-KEY-1[Q]{58}",
+          "reason": "all-Q placeholder used in documentation, not a credential"
+        }
+      ]
+    },
+    {
+      "id": "anthropic-api-key",
+      "label": "Anthropic API Key",
+      "regex": "\\bsk-ant-api03-[A-Za-z0-9_\\-]{93}AA\\b",
+      "severity": "high",
+      "source": "gitleaks",
+      "allowlist": [
+        {
+          "regex": "sk-ant-api03-[A]{93}AA",
+          "reason": "all-A placeholder used in documentation, not a credential"
+        }
+      ]
+    },
+    {
+      "id": "databricks-api-token",
+      "label": "Databricks API Token",
+      "regex": "\\bdapi[a-f0-9]{32}(?:-\\d)?\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "digitalocean-pat",
+      "label": "DigitalOcean Personal Access Token",
+      "regex": "\\bdop_v1_[a-f0-9]{64}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "gitlab-pat",
+      "label": "GitLab Personal Access Token",
+      "regex": "\\bglpat-[A-Za-z0-9_\\-]{20}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "npm-access-token",
+      "label": "npm Access Token",
+      "regex": "(?i)\\bnpm_[a-z0-9]{36}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "pypi-upload-token",
+      "label": "PyPI Upload Token",
+      "regex": "\\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\\-]{50,100}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "sendgrid-api-token",
+      "label": "SendGrid API Key",
+      "regex": "\\bSG\\.[A-Za-z0-9=_\\-]{22}\\.[A-Za-z0-9=_\\-]{43}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "shopify-access-token",
+      "label": "Shopify Access Token",
+      "regex": "\\bshpat_[a-fA-F0-9]{32}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "square-access-token",
+      "label": "Square Access Token",
+      "regex": "\\bsq0atp-[A-Za-z0-9_\\-]{22,60}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "vault-service-token",
+      "label": "HashiCorp Vault Service Token",
+      "regex": "\\bhvs\\.[A-Za-z0-9_\\-]{90,120}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "postman-api-token",
+      "label": "Postman API Key",
+      "regex": "\\bPMAK-[a-fA-F0-9]{24}-[a-fA-F0-9]{34}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "sentry-user-token",
+      "label": "Sentry User Token",
+      "regex": "\\bsntryu_[a-f0-9]{64}\\b",
+      "severity": "high",
+      "source": "gitleaks"
+    },
+    {
+      "id": "slack-webhook-url",
+      "label": "Slack Webhook URL",
+      "regex": "(?:https?://)?hooks\\.slack\\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}",
+      "severity": "medium",
+      "source": "gitleaks"
+    },
+    {
+      "id": "twilio-api-key",
+      "label": "Twilio API Key",
+      "regex": "\\bSK[0-9a-fA-F]{32}\\b",
+      "severity": "high",
+      "source": "gitleaks",
+      "keywords": ["twilio"]
+    }
+  ]
+}

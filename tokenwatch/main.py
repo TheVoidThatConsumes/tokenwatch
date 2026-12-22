@@ -4,6 +4,7 @@ main.py — tokenwatch CLI entrypoint
 Commands:
   scan <path> [--history] [--json]   scan working tree, optionally + git history
   report <path> [--history]          same as scan, but also writes JSON to reports/
+  rules [--json]                    list and validate the loaded detection ruleset
   init [--force]                     generate the GitHub Actions workflow file
   verify                             self-check the detection layers
   verify-online <path> --yes         opt-in: check detected credentials against
@@ -68,10 +69,12 @@ try:
     from tokenwatch.envelope import build_envelope
     from tokenwatch.scanner_core import decode_bytes, coverage_gap, ScanStats
     from tokenwatch.baseline import load_baseline, BaselineError
+    from tokenwatch.ruleset import RuleDataError, load_ruleset
 except ImportError:
     from envelope import build_envelope
     from scanner_core import decode_bytes, coverage_gap, ScanStats
     from baseline import load_baseline, BaselineError
+    from ruleset import RuleDataError, load_ruleset
 
 STATE_FILE = ".tokenwatch_state"
 STATE_KEY_ENV = "TOKENWATCH_STATE_KEY"
@@ -807,6 +810,41 @@ def cmd_report(args):
     return 1 if (_gates(outcome.findings) or tampered) else 0
 
 
+def cmd_rules(args):
+    """List the loaded ruleset and re-validate the on-disk data (TW-I5).
+
+    The ruleset is already loaded and validated at import; re-loading here
+    reports a rules file that changed on disk since import as an error
+    instead of listing stale data. Regex internals are deliberately not
+    printed: id, label, severity and provenance source are enough to audit
+    coverage without turning the output into a bypass recipe.
+    """
+    try:
+        ruleset = load_ruleset()
+    except RuleDataError as exc:
+        print(f"tokenwatch: error: invalid ruleset: {exc}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"valid": False, "error": str(exc)}, indent=2))
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "valid": True,
+            "rule_count": len(ruleset.rules),
+            "sources": ruleset.sources(),
+            "rules": [
+                {"id": rule.id, "label": rule.label,
+                 "severity": rule.severity, "source": rule.source}
+                for rule in ruleset.rules
+            ],
+        }, indent=2))
+        return 0
+    print(f"tokenwatch ruleset: {len(ruleset.rules)} rules, valid")
+    print(f"  {'id':32} {'severity':8} {'source':12} label")
+    for rule in ruleset.rules:
+        print(f"  {rule.id:32} {rule.severity:8} {rule.source:12} {rule.label}")
+    return 0
+
+
 def cmd_init(args):
     repo_root = find_repo_root(Path.cwd())
     if repo_root is None:
@@ -1023,6 +1061,12 @@ def build_parser():
     init_p = subparsers.add_parser("init", help="generate the GitHub Actions workflow file")
     init_p.add_argument("--force", action="store_true", help="overwrite existing workflow file")
     init_p.set_defaults(func=cmd_init)
+
+    rules_p = subparsers.add_parser(
+        "rules", help="list and validate the loaded detection ruleset")
+    rules_p.add_argument("--json", action="store_true",
+                         help="emit the rule list as JSON (id, label, severity, source)")
+    rules_p.set_defaults(func=cmd_rules)
 
     verify_p = subparsers.add_parser("verify", help="confirm tokenwatch is working in this environment")
     verify_p.set_defaults(func=cmd_verify)

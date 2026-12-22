@@ -47,5 +47,10 @@ where = ["."]
 include = ["tokenwatch*"]
 exclude = ["tests*"]
 
+[tool.setuptools.package-data]
+# The detection ruleset is data loaded at runtime; it must ship in the wheel
+# and sdist like the Python modules (TW-I5).
+tokenwatch = ["rules/*.json", "rules/*.md", "rules/LICENSE.gitleaks"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

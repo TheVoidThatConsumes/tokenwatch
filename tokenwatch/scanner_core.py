@@ -2,7 +2,9 @@
 scanner_core.py — detection layer for tokenwatch
 
 Five signals, combined by scan_text():
-  1. PATTERNS      — regex signatures for known secret formats
+  1. PATTERNS      — declarative regex rules for known secret formats
+                     (tokenwatch/rules/*.json, validated and compiled at
+                     import), with keyword gating and per-rule allowlists
   2. assignments   — keyword = value pairs (quoted OR unquoted, e.g. .env files)
   3. entropy()     — Shannon entropy scoring for high-randomness strings that
                      don't match a known pattern, with an alphabet-aware
@@ -225,61 +227,32 @@ class ScanStats:
 # ---------------------------------------------------------------------------
 # Layer 1: pattern matching
 # ---------------------------------------------------------------------------
-# Each entry: (label, compiled regex, severity)
-# severity is just a hint for report formatting — not a hard gate.
+# The ruleset is declarative data (tokenwatch/rules/*.json) loaded, validated
+# and compiled at import by ruleset.py: id, label, regex, severity, optional
+# keyword context, per-rule allowlist and source. A broken ruleset is recorded
+# there and raised by require_ruleset() from every scan entry point, so the
+# scanner refuses to run with a partial or empty ruleset (fail closed) while
+# the `rules` command can still report the problem.
 #
-# The regexes are module constants so the composite layer (TW-I2) pairs the
-# exact same shapes instead of maintaining a second, drifting copy.
+# PATTERNS keeps the historical (label, compiled regex, severity) shape for
+# verify_online, which pairs the exact same shapes instead of maintaining a
+# second, drifting copy.
 
-_AWS_KEY_ID_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
-_AWS_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)aws_secret_access_key\s*[=:]\s*['\"]?(?P<secret>[A-Za-z0-9/+=]{40})['\"]?"
+try:
+    from tokenwatch.ruleset import (  # noqa: F401
+        RULES, RULES_BY_ID, RuleDataError, require_ruleset,
+    )
+except ImportError:
+    from ruleset import (  # noqa: F401
+        RULES, RULES_BY_ID, RuleDataError, require_ruleset,
+    )
+
+PATTERNS = [(rule.label, rule.regex, rule.severity) for rule in RULES]
+
+_GITHUB_TOKEN_RULE_IDS = (
+    "github-pat", "github-fine-grained-pat", "github-server-token",
+    "github-oauth-token",
 )
-_GITHUB_PAT_RE = re.compile(r"\bghp_[A-Za-z0-9]{36}\b")
-_GITHUB_FINE_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")
-_GITHUB_SERVER_TOKEN_RE = re.compile(r"\bghs_[A-Za-z0-9]{36}\b")
-_GITHUB_OAUTH_RE = re.compile(r"\bgho_[A-Za-z0-9]{36}\b")
-_GITHUB_TOKEN_RES = (
-    _GITHUB_PAT_RE, _GITHUB_FINE_PAT_RE, _GITHUB_SERVER_TOKEN_RE, _GITHUB_OAUTH_RE,
-)
-
-PATTERNS = [
-    ("AWS Access Key ID", _AWS_KEY_ID_RE, "high"),
-
-    ("AWS Secret Access Key (heuristic)", _AWS_SECRET_ASSIGN_RE, "high"),
-
-    ("GitHub Personal Access Token", _GITHUB_PAT_RE, "high"),
-
-    ("GitHub Fine-grained Personal Access Token", _GITHUB_FINE_PAT_RE, "high"),
-
-    ("GitHub Server-to-Server Token", _GITHUB_SERVER_TOKEN_RE, "high"),
-
-    ("GitHub OAuth / App Token", _GITHUB_OAUTH_RE, "high"),
-
-    ("Stripe Live Secret Key",
-     re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"), "high"),
-
-    ("Generic Bearer Token",
-     re.compile(r"(?i)bearer\s+[A-Za-z0-9\-_.=]{20,}"), "medium"),
-
-    ("JWT Structure",
-     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"), "medium"),
-
-    ("PEM Private Key Header",
-     re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----"), "high"),
-
-    ("Database Connection String",
-     re.compile(r"(?i)\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s'\"]+:[^\s'\"]+@[^\s'\"]+"), "high"),
-
-    ("Slack Token",
-     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "medium"),
-
-    ("Generic API Key Assignment",
-     re.compile(r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token)\b\s*[=:]\s*['\"][A-Za-z0-9_\-]{16,}['\"]"), "medium"),
-
-    ("GitLab Runner Registration Token",
-     re.compile(r"\bGR1348[0-9A-Za-z_\-]{20}\b"), "high"),
-]
 
 
 # PEM blocks: the *identity* of a key is the whole block (header + body +
@@ -303,18 +276,32 @@ def _identity_text(label, match, text):
 
 
 def scan_patterns(text, stats=None):
-    """Return list of finding dicts for every pattern match in text."""
+    """Return list of finding dicts for every rule match in text.
+
+    A match is a candidate; it is rejected with a named reason when the
+    rule's keyword context is missing or the matched text is allowlisted.
+    """
+    require_ruleset()
     findings = []
-    for label, pattern, severity in PATTERNS:
-        for m in pattern.finditer(text):
+    for rule in RULES:
+        detector = f"pattern:{rule.label}"
+        for m in rule.regex.finditer(text):
             if stats is not None:
-                stats.candidate(f"pattern:{label}")
+                stats.candidate(detector)
+            if not rule.keyword_context_ok(text, m.start(), m.end()):
+                if stats is not None:
+                    stats.rejection(detector, "keyword-missing")
+                continue
+            if rule.is_allowlisted(m.group(0)):
+                if stats is not None:
+                    stats.rejection(detector, "allowlisted")
+                continue
             line_no = text.count("\n", 0, m.start()) + 1
             findings.append({
-                "label": label,
-                "severity": severity,
+                "label": rule.label,
+                "severity": rule.severity,
                 "match": _redact(m.group(0)),
-                "match_sha256": match_sha256(_identity_text(label, m, text)),
+                "match_sha256": match_sha256(_identity_text(rule.label, m, text)),
                 "line": line_no,
                 "layer": "pattern",
                 # Internal only (stripped by _scan_layers): lets composite
@@ -419,17 +406,8 @@ def _overlaps(first, second):
     return first[0] < second[1] and second[0] < first[1]
 
 
-def _collect(regexes, text, value_group=0):
-    """(offset, line, value, raw_match) per match, capped in document order.
-
-    Every regex stream is already offset-sorted; heapq.merge keeps the cap in
-    true document order across them (stable on ties, and it never compares
-    match objects). _LineTracker relies on that ordering.
-    """
-    streams = [
-        ((m.start(), m.group(value_group), m.group(0)) for m in regex.finditer(text))
-        for regex in regexes
-    ]
+def _collect_streams(streams, text):
+    """Merge offset-sorted match streams, capped in document order."""
     lines = _LineTracker(text)
     items = []
     for offset, value, raw in heapq.merge(*streams, key=lambda item: item[0]):
@@ -437,6 +415,37 @@ def _collect(regexes, text, value_group=0):
             break
         items.append((offset, lines.line_at(offset), value, raw))
     return items
+
+
+def _collect(regexes, text, value_group=0):
+    """(offset, line, value, raw_match) per match, capped in document order.
+
+    Every regex stream is already offset-sorted; heapq.merge keeps the cap in
+    true document order across them (stable on ties, and it never compares
+    match objects). _LineTracker relies on that ordering.
+    """
+    return _collect_streams(
+        (((m.start(), m.group(value_group), m.group(0))
+          for m in regex.finditer(text)) for regex in regexes),
+        text,
+    )
+
+
+def _collect_rules(rules, text, value_group=0):
+    """_collect for Rule objects, honoring keyword gating and allowlists.
+
+    A half dropped by its own rule must not come back as part of a pair. The
+    shipped core rules have neither keywords nor allowlists on these shapes,
+    so this is identical to _collect over their regexes.
+    """
+    return _collect_streams(
+        (((m.start(), m.group(value_group), m.group(0))
+          for m in rule.regex.finditer(text)
+          if rule.keyword_context_ok(text, m.start(), m.end())
+          and not rule.is_allowlisted(m.group(0)))
+         for rule in rules),
+        text,
+    )
 
 
 def _span(item):
@@ -500,6 +509,7 @@ def scan_composites(text, stats=None):
     Findings are capped and deduped by identity: the same pair is never
     reported twice; a later duplicate keeps its single-signal finding.
     """
+    require_ruleset()
     findings = []
     lines = set()
     hashes = set()
@@ -532,8 +542,9 @@ def scan_composites(text, stats=None):
     # AWS: access key ID + a 40-char secret assigned to aws_secret_access_key.
     # The secret is the conclusive half, so the finding points at its line.
     aws_detector = "composite:AWS Access Key Pair"
-    aws_keys = _collect((_AWS_KEY_ID_RE,), text)
-    aws_secrets = _collect((_AWS_SECRET_ASSIGN_RE,), text, value_group="secret")
+    aws_keys = _collect_rules((RULES_BY_ID["aws-access-key-id"],), text)
+    aws_secrets = _collect_rules(
+        (RULES_BY_ID["aws-secret-access-key"],), text, value_group="secret")
     aws_pairs = list(_pair_nearest(aws_secrets, aws_keys))
     if stats is not None:
         stats.candidate(aws_detector, len(aws_secrets))
@@ -561,7 +572,8 @@ def scan_composites(text, stats=None):
     # normalized (GITHUB_TOKEN, AUTHORIZATION, ...) so reformatting the
     # assignment does not change the fingerprint.
     github_detector = "composite:GitHub Token Pair"
-    github_tokens = _collect(_GITHUB_TOKEN_RES, text)
+    github_tokens = _collect_rules(
+        tuple(RULES_BY_ID[rule_id] for rule_id in _GITHUB_TOKEN_RULE_IDS), text)
     github_contexts = _collect((_GITHUB_CONTEXT_RE,), text, value_group="context")
     github_pairs = list(_pair_nearest(github_tokens, github_contexts))
     if stats is not None:
@@ -1159,6 +1171,7 @@ def scan_decoded(text, direct_findings, covered_hashes=(), stats=None):
 
 def scan_text(text, stats=None):
     """Run all layers on a text blob, dedupe overlapping hits per line."""
+    require_ruleset()
     direct, covered_hashes = _scan_layers(text, stats=stats)
     findings = direct + scan_decoded(text, direct, covered_hashes, stats=stats)
     if stats is not None:

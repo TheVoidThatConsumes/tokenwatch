@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "aws-access-key-id",
+      "label": "AWS Access Key ID",
+      "regex": "\\bAKIA[0-9A-Z]{16}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "aws-secret-access-key",
+      "label": "AWS Secret Access Key (heuristic)",
+      "regex": "(?i)aws_secret_access_key\\s*[=:]\\s*['\"]?(?P<secret>[A-Za-z0-9/+=]{40})['\"]?",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "github-pat",
+      "label": "GitHub Personal Access Token",
+      "regex": "\\bghp_[A-Za-z0-9]{36}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "github-fine-grained-pat",
+      "label": "GitHub Fine-grained Personal Access Token",
+      "regex": "\\bgithub_pat_[A-Za-z0-9_]{22,}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "github-server-token",
+      "label": "GitHub Server-to-Server Token",
+      "regex": "\\bghs_[A-Za-z0-9]{36}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "github-oauth-token",
+      "label": "GitHub OAuth / App Token",
+      "regex": "\\bgho_[A-Za-z0-9]{36}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "stripe-live-secret-key",
+      "label": "Stripe Live Secret Key",
+      "regex": "\\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "generic-bearer-token",
+      "label": "Generic Bearer Token",
+      "regex": "(?i)bearer\\s+[A-Za-z0-9\\-_.=]{20,}",
+      "severity": "medium",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "jwt-structure",
+      "label": "JWT Structure",
+      "regex": "\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\b",
+      "severity": "medium",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "pem-private-key-header",
+      "label": "PEM Private Key Header",
+      "regex": "-----BEGIN (RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "database-connection-string",
+      "label": "Database Connection String",
+      "regex": "(?i)\\b(postgres(?:ql)?|mysql|mongodb(?:\\+srv)?)://[^\\s'\"]+:[^\\s'\"]+@[^\\s'\"]+",
+      "severity": "high",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "slack-token",
+      "label": "Slack Token",
+      "regex": "\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b",
+      "severity": "medium",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "generic-api-key-assignment",
+      "label": "Generic API Key Assignment",
+      "regex": "(?i)\\b(api[_-]?key|secret[_-]?key|access[_-]?token)\\b\\s*[=:]\\s*['\"][A-Za-z0-9_\\-]{16,}['\"]",
+      "severity": "medium",
+      "source": "tokenwatch"
+    },
+    {
+      "id": "gitlab-runner-registration-token",
+      "label": "GitLab Runner Registration Token",
+      "regex": "\\bGR1348[0-9A-Za-z_\\-]{20}\\b",
+      "severity": "high",
+      "source": "tokenwatch"
+    }
+  ]
+}
