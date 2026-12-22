@@ -199,7 +199,7 @@ Format — versioned, human-reviewable JSON:
 }
 ```
 
-- `fingerprint` (required) hashes rule/secret type + path + commit/blob identity + a hash of the matched secret. Line numbers are deliberately excluded: moving code does not invalidate an entry, while a *different* secret in the same file does (PEM identities cover the whole key block, not just its header).
+- `fingerprint` (required) hashes rule/secret type + path + commit/blob identity + a hash of the matched secret. Line numbers are deliberately excluded: moving code does not invalidate an entry, while a *different* secret in the same file does (PEM identities cover the whole key block, not just its header). The `--json` envelope includes each finding's `fingerprint` (primary identity) and `fingerprints` (all equivalent identities, e.g. working-tree and blob) computed from the same inputs as apply-time matching, so entries can be generated directly from JSON output.
 - `reason` and `expires` (`YYYY-MM-DD`) are mandatory. An entry missing either makes the whole baseline invalid.
 - `path`/`rule` are optional cross-checks for reviewers. If present they must agree with the finding, otherwise the entry does not suppress.
 - No wildcards or globs are accepted anywhere. An entry is an exact identity.

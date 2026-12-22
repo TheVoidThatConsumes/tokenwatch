@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenwatch-cli"
-version = "0.8.0"
+version = "0.8.1"
 description = "Scans a repo for leaked secrets and credentials."
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "Apache-2.0"

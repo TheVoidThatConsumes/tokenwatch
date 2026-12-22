@@ -405,6 +405,51 @@ def test_duplicate_entries_warn_and_first_entry_wins(tmp_path, capsys):
     assert not [f for f in data["findings"] if f["category"] == "scan-coverage-gap"]
 
 
+def test_json_finding_round_trips_to_baseline(tmp_path, capsys):
+    # TW-29: the documented workflow -- scan --json, take the finding, build an
+    # entry with finding_fingerprint(), re-scan with --baseline -- must work
+    # for generic-secret findings too, not just PEM.
+    # Assembled from fragments so this repo's own scan stays clean.
+    _write(tmp_path / "api.js",
+           "fetch(url, { credentials: '" + "same" + "-origin' });\n")
+    code, out, _err = run_cli(["scan", str(tmp_path), "--json"], capsys)
+    assert code == 1
+    envelope = parse_envelope(out)
+    finding = next(
+        f for f in envelope["findings"] if f["title"] == "Generic Secret Assignment"
+    )
+    assert finding["secret_type"] == "GENERICSECRET"
+
+    baseline = _baseline(tmp_path / "base.json", [{
+        "fingerprint": finding_fingerprint(finding),
+        "reason": "same-origin is a fetch option, not a credential",
+        "expires": FUTURE,
+    }])
+    code, out, _err = run_cli(
+        ["scan", str(tmp_path), "--baseline", str(baseline), "--json"], capsys,
+    )
+    assert code == 0
+    data = parse_envelope(out)
+    assert data["accepted_count"] == 1
+    accepted = next(f for f in data["findings"] if f.get("baseline_suppressed"))
+    assert accepted["title"] == "Generic Secret Assignment"
+
+
+def test_second_apply_on_accepted_output_does_not_warn_stale(tmp_path, capsys):
+    _write(tmp_path / "leaked.py", f'aws = "{AWS_KEY}"\n')
+    _code, out, _err = run_cli(["scan", str(tmp_path), "--json"], capsys)
+    envelope = parse_envelope(out)
+    baseline = Baseline([_entry(envelope["findings"][0])])
+
+    suppressed, warnings = baseline.apply(envelope["findings"])
+    assert suppressed == 1
+    assert not any("stale" in w for w in warnings)
+
+    suppressed_again, warnings_again = baseline.apply(envelope["findings"])
+    assert suppressed_again == 0  # already accepted, not double-counted
+    assert not any("stale" in w for w in warnings_again)
+
+
 def test_two_pems_same_header_different_bodies(tmp_path, capsys):
     # TW-28: match_sha256 used to hash only the header, so a second, distinct
     # PEM in the same file was suppressed by the first PEM's entry.

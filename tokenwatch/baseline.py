@@ -116,12 +116,27 @@ def _fingerprint_for(finding, identity):
 
 
 def finding_fingerprints(finding):
-    """All stable identities for one finding (see _identities_for)."""
+    """All stable identities for one finding (see _identities_for).
+
+    Envelope findings carry an explicit `fingerprints` list computed from the
+    internal finding at scan time, so a baseline entry generated from JSON
+    uses exactly the same identity inputs as apply-time matching.
+    """
+    explicit = finding.get("fingerprints")
+    if explicit:
+        return set(explicit)
     return {_fingerprint_for(finding, identity) for identity in _identities_for(finding)}
 
 
 def finding_fingerprint(finding):
-    """Primary stable identity (line-number independent) for display."""
+    """Primary stable identity (line-number independent) for display.
+
+    Envelope findings carry the primary `fingerprint` explicitly for the same
+    reason as `fingerprints` above.
+    """
+    explicit = finding.get("fingerprint")
+    if explicit:
+        return explicit
     return _fingerprint_for(finding, _identities_for(finding)[0])
 
 
@@ -224,6 +239,12 @@ class Baseline:
         matched = set()
         suppressed = 0
         for finding in findings:
+            # Already accepted earlier in this process: count the entry as
+            # matched again instead of warning it is stale.
+            if finding.get("baseline_suppressed") and finding.get("baseline_fingerprint"):
+                if finding["baseline_fingerprint"] in by_fingerprint:
+                    matched.add(finding["baseline_fingerprint"])
+                continue
             if finding.get("layer") == "coverage" or finding.get("category") == "scan-coverage-gap":
                 continue  # coverage gaps are never suppressible
             fingerprint = finding_fingerprint(finding)

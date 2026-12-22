@@ -126,6 +126,16 @@ def to_envelope_finding(f, subtype_counters):
         "file": f.get("file"),
         "line": f.get("line"),
     }
+    # The documented way to build a baseline entry is to take a finding from
+    # --json output. Emit the same identity values apply-time matching uses
+    # (including the full-secret hash and blob identities) so that round-trip
+    # is exact for every finding type, not just PEM (TW-29).
+    try:
+        from tokenwatch.baseline import finding_fingerprint, finding_fingerprints
+    except ImportError:  # script-dir layout
+        from baseline import finding_fingerprint, finding_fingerprints
+    envelope_finding["fingerprint"] = finding_fingerprint(f)
+    envelope_finding["fingerprints"] = sorted(finding_fingerprints(f))
     if "commit" in f:
         envelope_finding["commit"] = f["commit"]
     if evidence:

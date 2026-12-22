@@ -4,6 +4,23 @@ All notable changes to tokenwatch are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] — 2026-12-22
+
+### Fixed
+
+- **TW-29**: baseline entries generated from `--json` output now match at
+  apply time for every finding type, not just PEM. Envelope findings carry
+  `fingerprint` and `fingerprints` computed from the same identity inputs
+  used by apply-time matching (rule, path, blob/commit identity, full-secret
+  hash), so `finding_fingerprint()` on a JSON finding reproduces the
+  apply-time identity. A generic-secret false positive (the fetch
+  `credentials` option `same-origin`) now round-trips: scan → copy
+  fingerprint → re-scan with
+  `--baseline` → accepted.
+- Re-applying a baseline to already-accepted output no longer warns that the
+  matching entry is "stale, prune it"; already-accepted findings are counted
+  as matched instead of double-counted.
+
 ## [0.8.0] — 2026-12-22
 
 Security hardening release from a full adversarial audit (TW-01 … TW-26).
