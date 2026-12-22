@@ -7,6 +7,7 @@ loader fails closed on malformed data.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -401,9 +402,13 @@ def test_rules_command_reports_invalid_ruleset_in_a_real_process(tmp_path):
     data["rules"][0]["regex"] = "broken("
     curated.write_text(json.dumps(data))
 
+    # PYTHONPATH puts the copy ahead of an installed tokenwatch: otherwise
+    # `import tokenwatch` resolves to site-packages and the corrupted copy is
+    # never loaded (the test then passes locally but not in CI).
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
     result = subprocess.run(
         [sys.executable, str(package / "main.py"), "rules", "--json"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env,
     )
     assert result.returncode == 2
     payload = json.loads(result.stdout)  # stdout is still one valid JSON doc
@@ -415,7 +420,7 @@ def test_rules_command_reports_invalid_ruleset_in_a_real_process(tmp_path):
     # emits an envelope and a clear error instead of a traceback.
     scan = subprocess.run(
         [sys.executable, str(package / "main.py"), "scan", str(package), "--json"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env,
     )
     assert scan.returncode == 2
     envelope = json.loads(scan.stdout)
