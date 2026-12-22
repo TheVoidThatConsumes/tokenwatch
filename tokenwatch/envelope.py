@@ -4,7 +4,8 @@ Gossamer finding-envelope schema (schema/finding-envelope.schema.json).
 
 Internal finding shape (from scanner_core.py / history_walker.py):
     {"label": str, "severity": "high"|"medium"|"low", "file": str,
-     "line": int, "match": str, "layer": "pattern"|"entropy"|"assignment"|"coverage",
+     "line": int, "match": str,
+     "layer": "pattern"|"entropy"|"assignment"|"composite"|"coverage",
      "commit": str (optional, history findings only),
      "category": str (optional), "non_scored": bool (optional),
      "description": str (optional)}
@@ -43,11 +44,13 @@ SEVERITY_MAP = {
 # the schema's id pattern is ^[A-Z]{2,3}-[A-Z0-9]+-[0-9]{3,}$.
 LABEL_SUBTYPES = [
     ("AWS Access Key ID", "AWS"),
+    ("AWS Access Key Pair", "AWS"),
     ("AWS Secret Access Key", "AWS"),
     ("GitHub Personal Access Token", "GITHUB"),
     ("GitHub Fine-grained Personal Access Token", "GITHUB"),
     ("GitHub Server-to-Server Token", "GITHUB"),
     ("GitHub OAuth", "GITHUB"),
+    ("GitHub Token Pair", "GITHUB"),
     ("Stripe Live Secret Key", "STRIPE"),
     ("Generic Bearer Token", "BEARER"),
     ("JWT Structure", "JWT"),

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from conftest import (
-    AWS_KEY, REPO_ROOT, assert_valid_envelope, commit_all, init_repo,
+    AWS_KEY, AWS_SECRET, REPO_ROOT, assert_valid_envelope, commit_all, init_repo,
     parse_envelope, run_cli,
 )
 from tokenwatch.baseline import (
@@ -433,6 +433,38 @@ def test_json_finding_round_trips_to_baseline(tmp_path, capsys):
     assert data["accepted_count"] == 1
     accepted = next(f for f in data["findings"] if f.get("baseline_suppressed"))
     assert accepted["title"] == "Generic Secret Assignment"
+
+
+def test_composite_pair_baseline_binds_both_halves(tmp_path, capsys):
+    # TW-I2: a pair's identity covers both halves, so a baseline entry
+    # survives reformatting but not a change to either half.
+    target = _write(
+        tmp_path / "pair.env",
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET}\n",
+    )
+    findings = scan_directory(tmp_path)
+    assert [f["label"] for f in findings] == ["AWS Access Key Pair"]
+    baseline = _baseline(tmp_path / "base.json", [_entry(findings[0])])
+
+    # Same pair, reformatted and reordered: still the same identity.
+    target.write_text(
+        f'aws_secret_access_key: "{AWS_SECRET}"\naws_access_key_id: {AWS_KEY}\n')
+    code, out, _err = run_cli(
+        ["scan", str(tmp_path), "--baseline", str(baseline), "--json"], capsys,
+    )
+    assert code == 0
+    assert parse_envelope(out)["accepted_count"] == 1
+
+    # The secret half changed: the entry no longer matches, the pair gates.
+    target.write_text(
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET[:-1]}Z\n")
+    code, out, _err = run_cli(
+        ["scan", str(tmp_path), "--baseline", str(baseline), "--json"], capsys,
+    )
+    assert code == 1
+    data = parse_envelope(out)
+    assert data["accepted_count"] == 0
+    assert data["summary"]["HIGH"] == 1
 
 
 def test_second_apply_on_accepted_output_does_not_warn_stale(tmp_path, capsys):

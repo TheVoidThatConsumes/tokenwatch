@@ -1,7 +1,7 @@
 """
 scanner_core.py — detection layer for tokenwatch
 
-Four signals, combined by scan_text():
+Five signals, combined by scan_text():
   1. PATTERNS      — regex signatures for known secret formats
   2. assignments   — keyword = value pairs (quoted OR unquoted, e.g. .env files)
   3. entropy()     — Shannon entropy scoring for high-randomness strings that
@@ -10,18 +10,23 @@ Four signals, combined by scan_text():
   4. decoding      — base64/hex/percent-encoded runs are decoded and rescanned
                      (bounded depth/size), because secrets are often hidden one
                      encoding deep (TW-I1).
+  5. composites    — two related signals that are only conclusive together
+                     (an AWS access key ID next to its secret, a GitHub token
+                     next to its use context) become one finding, replacing
+                     the weaker single-signal findings they cover (TW-I2).
 
 Kept dependency-free (stdlib only) so tokenwatch works as a zero-install,
 copy-paste-friendly CLI.
 """
 
 import base64
+import bisect
 import hashlib
 import heapq
 import math
 import re
 import urllib.parse
-from collections import Counter
+from collections import Counter, namedtuple
 
 # ---------------------------------------------------------------------------
 # Decoding policy
@@ -75,25 +80,34 @@ def coverage_gap(file, description, label="Scan coverage gap", severity="medium"
 # ---------------------------------------------------------------------------
 # Each entry: (label, compiled regex, severity)
 # severity is just a hint for report formatting — not a hard gate.
+#
+# The regexes are module constants so the composite layer (TW-I2) pairs the
+# exact same shapes instead of maintaining a second, drifting copy.
+
+_AWS_KEY_ID_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_AWS_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)aws_secret_access_key\s*[=:]\s*['\"]?(?P<secret>[A-Za-z0-9/+=]{40})['\"]?"
+)
+_GITHUB_PAT_RE = re.compile(r"\bghp_[A-Za-z0-9]{36}\b")
+_GITHUB_FINE_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")
+_GITHUB_SERVER_TOKEN_RE = re.compile(r"\bghs_[A-Za-z0-9]{36}\b")
+_GITHUB_OAUTH_RE = re.compile(r"\bgho_[A-Za-z0-9]{36}\b")
+_GITHUB_TOKEN_RES = (
+    _GITHUB_PAT_RE, _GITHUB_FINE_PAT_RE, _GITHUB_SERVER_TOKEN_RE, _GITHUB_OAUTH_RE,
+)
 
 PATTERNS = [
-    ("AWS Access Key ID",
-     re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "high"),
+    ("AWS Access Key ID", _AWS_KEY_ID_RE, "high"),
 
-    ("AWS Secret Access Key (heuristic)",
-     re.compile(r"(?i)aws_secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "high"),
+    ("AWS Secret Access Key (heuristic)", _AWS_SECRET_ASSIGN_RE, "high"),
 
-    ("GitHub Personal Access Token",
-     re.compile(r"\bghp_[A-Za-z0-9]{36}\b"), "high"),
+    ("GitHub Personal Access Token", _GITHUB_PAT_RE, "high"),
 
-    ("GitHub Fine-grained Personal Access Token",
-     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "high"),
+    ("GitHub Fine-grained Personal Access Token", _GITHUB_FINE_PAT_RE, "high"),
 
-    ("GitHub Server-to-Server Token",
-     re.compile(r"\bghs_[A-Za-z0-9]{36}\b"), "high"),
+    ("GitHub Server-to-Server Token", _GITHUB_SERVER_TOKEN_RE, "high"),
 
-    ("GitHub OAuth / App Token",
-     re.compile(r"\bgho_[A-Za-z0-9]{36}\b"), "high"),
+    ("GitHub OAuth / App Token", _GITHUB_OAUTH_RE, "high"),
 
     ("Stripe Live Secret Key",
      re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"), "high"),
@@ -154,6 +168,9 @@ def scan_patterns(text):
                 "match_sha256": match_sha256(_identity_text(label, m, text)),
                 "line": line_no,
                 "layer": "pattern",
+                # Internal only (stripped by _scan_layers): lets composite
+                # pairing suppress exactly the findings it covers by span.
+                "_span": (m.start(), m.end()),
             })
     return findings
 
@@ -172,6 +189,232 @@ def _redact(s):
     front = max(1, budget // 2)
     back = max(1, budget - front)
     return s[:front] + "*" * (n - front - back) + s[-back:]
+
+
+# ---------------------------------------------------------------------------
+# Composite pairing (TW-I2) — the fifth signal
+# ---------------------------------------------------------------------------
+# One signal is often ambiguous; two related ones together are conclusive.
+# Pair the strongest half of a known secret shape with its use context and
+# emit ONE finding covering both. Only the exact single findings for the
+# halves are superseded, matched by span overlap: an unrelated secret that
+# merely shares a line (a Stripe key next to an AWS pair, a JWT next to a
+# token) is still reported. A pair is one finding, never three.
+#
+# Pairing is bounded: regex scans are linear, each strong half looks up its
+# nearest weak half with a binary search (O(log n)), candidate lists and
+# emitted findings are capped, and duplicate pairs are deduped by identity.
+#
+# Assignment rule (documented limitation): each strong half independently
+# picks the nearest weak half by line, ties broken by offset distance, and a
+# weak half may serve several strong halves. Reordering lines can therefore
+# re-pair halves and change a pair's fingerprint; the halves themselves are
+# still reported either way.
+
+_COMPOSITE_MAX_FINDINGS = 32      # per text blob, like the decoding layer
+_COMPOSITE_MAX_CANDIDATES = 2048  # per half list; a hostile file cannot blow up pairing
+_COMPOSITE_MAX_LINE_DISTANCE = 5  # halves further apart stay independent findings
+
+# What a composite superseded. `lines` drives the weaker-layer dedupe,
+# `hashes` keeps the decoding layer from resurfacing a lone half, and `spans`
+# lets callers suppress only overlapping pattern findings.
+_CompositeCoverage = namedtuple("_CompositeCoverage", "lines hashes spans")
+
+# The AWS secret pattern stops after 40 chars; identity must still cover the
+# whole value, or two values differing only past char 40 share a fingerprint.
+_SECRET_VALUE_TAIL_RE = re.compile(r"[A-Za-z0-9/+=]+")
+
+# GitHub use context: a GitHub-specific assignment name or an auth header.
+# Deliberately not a bare `token =`: existing single-token behavior is kept.
+_GITHUB_CONTEXT_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9])
+    (?P<context>
+        github[_-]?(?:token|pat|access[_-]?token|api[_-]?token)
+      | gh[_-]?(?:token|pat)
+      | authorization
+      | x-github-token
+      | x-auth-token
+    )
+    \b \s* [:=] \s* (?:bearer\s+|token\s+)?
+    """
+)
+
+
+class _LineTracker:
+    """Line numbers for offsets supplied in non-decreasing order.
+
+    O(1) memory and O(n) total work: the newline cursor only moves forward.
+    Storing every newline offset as a Python int in a list costs many times
+    the blob size on newline-heavy input, which matters for history scans.
+    """
+
+    __slots__ = ("_text", "_next", "_line")
+
+    def __init__(self, text):
+        self._text = text
+        self._next = 0
+        self._line = 1
+
+    def line_at(self, offset):
+        while True:
+            newline = self._text.find("\n", self._next)
+            if newline < 0 or newline >= offset:
+                return self._line
+            self._line += 1
+            self._next = newline + 1
+
+
+def _overlaps(first, second):
+    """True when two (start, end) spans share at least one character."""
+    return first[0] < second[1] and second[0] < first[1]
+
+
+def _collect(regexes, text, value_group=0):
+    """(offset, line, value, raw_match) per match, capped in document order.
+
+    Every regex stream is already offset-sorted; heapq.merge keeps the cap in
+    true document order across them (stable on ties, and it never compares
+    match objects). _LineTracker relies on that ordering.
+    """
+    streams = [
+        ((m.start(), m.group(value_group), m.group(0)) for m in regex.finditer(text))
+        for regex in regexes
+    ]
+    lines = _LineTracker(text)
+    items = []
+    for offset, value, raw in heapq.merge(*streams, key=lambda item: item[0]):
+        if len(items) >= _COMPOSITE_MAX_CANDIDATES:
+            break
+        items.append((offset, lines.line_at(offset), value, raw))
+    return items
+
+
+def _span(item):
+    """Span of an item's raw match."""
+    return item[0], item[0] + len(item[3])
+
+
+def _value_span(item):
+    """Span of the captured value inside the raw match."""
+    start = item[0] + item[3].index(item[2])
+    return start, start + len(item[2])
+
+
+def _full_secret_value_span(text, item):
+    """The whole value run, not just the 40 chars the AWS pattern matched."""
+    start, end = _value_span(item)
+    tail = _SECRET_VALUE_TAIL_RE.match(text, end)
+    return start, (tail.end() if tail else end)
+
+
+def _pair_nearest(strong, weak):
+    """Yield (strong, weak) pairs nearest by line, ties by offset distance.
+
+    Both lists are in document order, so the nearest weak half is always one
+    of the two entries around the strong half's line in the sorted list. A
+    weak half may pair with several strong halves (two secrets next to one
+    key); every distinct pair is a distinct finding.
+    """
+    if not weak:
+        return
+    weak_lines = [w[1] for w in weak]
+    for s in strong:
+        index = bisect.bisect_left(weak_lines, s[1])
+        best = None
+        for candidate in (index - 1, index):
+            if not 0 <= candidate < len(weak):
+                continue
+            w = weak[candidate]
+            distance = abs(w[1] - s[1])
+            if distance > _COMPOSITE_MAX_LINE_DISTANCE:
+                continue
+            score = (distance, abs(w[0] - s[0]))
+            if best is None or score < best[0]:
+                best = (score, w)
+        if best is not None:
+            yield s, best[1]
+
+
+def scan_composites(text):
+    """Pair related signals into one finding (TW-I2).
+
+    Returns (findings, coverage) where coverage is a _CompositeCoverage:
+      lines  -- every half line, for both rules (AWS key + secret, GitHub
+                token + context); the weaker assignment/entropy layers are
+                deduped per line against these, as against any pattern hit
+      hashes -- match hashes of the single findings replaced, so the decoding
+                layer does not resurface a lone half of an already-reported pair
+      spans  -- spans of the halves, so callers suppress only overlapping
+                pattern findings and never an unrelated secret on the line
+
+    Findings are capped and deduped by identity: the same pair is never
+    reported twice; a later duplicate keeps its single-signal finding.
+    """
+    findings = []
+    lines = set()
+    hashes = set()
+    spans = []
+    emitted = set()
+
+    def emit(label, display, material, line, half_lines, half_spans, half_hashes):
+        if len(findings) >= _COMPOSITE_MAX_FINDINGS:
+            return
+        identity = match_sha256("\x1f".join(material))
+        if identity in emitted:
+            return
+        emitted.add(identity)
+        findings.append({
+            "label": label,
+            "severity": "high",
+            "match": display,
+            "match_sha256": identity,
+            "line": line,
+            "layer": "composite",
+        })
+        lines.update(half_lines)
+        spans.extend(half_spans)
+        hashes.update(half_hashes)
+
+    # AWS: access key ID + a 40-char secret assigned to aws_secret_access_key.
+    # The secret is the conclusive half, so the finding points at its line.
+    aws_keys = _collect((_AWS_KEY_ID_RE,), text)
+    aws_secrets = _collect((_AWS_SECRET_ASSIGN_RE,), text, value_group="secret")
+    for secret_item, key_item in _pair_nearest(aws_secrets, aws_keys):
+        secret_span = _full_secret_value_span(text, secret_item)
+        if _overlaps(_span(key_item), secret_span):
+            continue  # key-id-shaped run inside the secret value: not a pair
+        key_id = key_item[2]
+        emit(
+            "AWS Access Key Pair",
+            f"{_redact(key_id)} / {_redact(secret_item[2])}",
+            (key_id, text[secret_span[0]:secret_span[1]]),
+            secret_item[1],
+            (key_item[1], secret_item[1]),
+            (_span(key_item), _span(secret_item)),
+            (match_sha256(key_item[3]), match_sha256(secret_item[3])),
+        )
+
+    # GitHub: token + GitHub-specific use context. The token is the
+    # conclusive half, so the finding points at its line. The context is
+    # normalized (GITHUB_TOKEN, AUTHORIZATION, ...) so reformatting the
+    # assignment does not change the fingerprint.
+    github_tokens = _collect(_GITHUB_TOKEN_RES, text)
+    github_contexts = _collect((_GITHUB_CONTEXT_RE,), text, value_group="context")
+    for token_item, context_item in _pair_nearest(github_tokens, github_contexts):
+        token_text = token_item[2]
+        role = re.sub(r"[-_]", "_", context_item[2]).upper()
+        emit(
+            "GitHub Token Pair",
+            f"{_redact(token_text)} in {role}",
+            (token_text, role),
+            token_item[1],
+            (token_item[1], context_item[1]),
+            (_span(token_item),),
+            (match_sha256(token_item[3]),),
+        )
+
+    return findings, _CompositeCoverage(lines, hashes, spans)
 
 
 # ---------------------------------------------------------------------------
@@ -536,17 +779,38 @@ def _decoded_candidates(text):
 
 
 def _scan_layers(text):
-    """Run the three direct layers on a text blob, dedupe per line."""
-    pattern_hits = scan_patterns(text)
+    """Run the direct layers on a text blob, dedupe per line.
+
+    Composite pairing runs first and supersedes the single findings for its
+    halves: a key ID that is part of a pair is reported once, as the pair,
+    not again on its own. A pattern finding is superseded only when its span
+    overlaps a paired half, so an unrelated secret sharing the line survives.
+    The weaker assignment/entropy layers are deduped per line against the
+    half lines, as they are against any pattern hit.
+
+    Returns (findings, covered_hashes): the hashes are the single findings a
+    composite replaced, so scan_decoded can suppress a decoded lone half.
+    """
+    composite_hits, coverage = scan_composites(text)
+    pattern_hits = []
+    for finding in scan_patterns(text):
+        span = finding.pop("_span")
+        if any(_overlaps(span, half) for half in coverage.spans):
+            continue
+        pattern_hits.append(finding)
     assignment_hits = scan_assignments(text)
     entropy_hits = scan_entropy(text)
 
-    claimed_lines = {f["line"] for f in pattern_hits}
+    claimed_lines = set(coverage.lines)
+    claimed_lines.update(f["line"] for f in pattern_hits)
     assignment_hits = [f for f in assignment_hits if f["line"] not in claimed_lines]
     claimed_lines |= {f["line"] for f in assignment_hits}
     entropy_hits = [f for f in entropy_hits if f["line"] not in claimed_lines]
 
-    return pattern_hits + assignment_hits + entropy_hits
+    return (
+        composite_hits + pattern_hits + assignment_hits + entropy_hits,
+        coverage.hashes,
+    )
 
 
 def _scan_decoded_content(decoded):
@@ -568,19 +832,23 @@ def _scan_decoded_content(decoded):
         contents = [run for run in _PRINTABLE_RUN_RE.findall(decoded) if run.strip()]
     found = []
     for content in contents:
-        found.extend(f for f in _scan_layers(content) if f["layer"] != "entropy")
+        layer_findings, _covered = _scan_layers(content)
+        found.extend(f for f in layer_findings if f["layer"] != "entropy")
     return found
 
 
-def scan_decoded(text, direct_findings):
+def scan_decoded(text, direct_findings, covered_hashes=()):
     """Rescan base64/hex/percent-decoded content, bounded (TW-I1).
 
     Breadth-first so the shallowest encoding wins, deduped by secret identity
-    against direct findings and against itself. The attempt budget is charged
-    only for unique content, in document order, and an oversized decode is
-    truncated to the remaining budget (never dropped whole).
+    against direct findings and against itself. `covered_hashes` are the single
+    findings already folded into a composite, so a decoded lone half of a
+    reported pair does not reappear. The attempt budget is charged only for
+    unique content, in document order, and an oversized decode is truncated
+    to the remaining budget (never dropped whole).
     """
     direct_hashes = {f["match_sha256"] for f in direct_findings}
+    direct_hashes.update(covered_hashes)
     emitted = set()
     findings = []
     seen_content = {text}
@@ -631,5 +899,5 @@ def scan_decoded(text, direct_findings):
 
 def scan_text(text):
     """Run all layers on a text blob, dedupe overlapping hits per line."""
-    direct = _scan_layers(text)
-    return direct + scan_decoded(text, direct)
+    direct, covered_hashes = _scan_layers(text)
+    return direct + scan_decoded(text, direct, covered_hashes)

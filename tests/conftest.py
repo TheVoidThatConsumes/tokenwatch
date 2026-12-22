@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Fragments, deliberately not contiguous in source.
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+AWS_SECRET = ("AbCd" + "1234") * 5  # 40 chars, the shape aws_secret_access_key carries
 GITHUB_PAT = "ghp_" + "a1b2" * 9
 GITHUB_FINE_PAT = "github_pat_" + "11AB" + "CDEFG0_" + "a" * 50
 STRIPE_LIVE = "sk_live_" + "a1B2c3D4" * 3

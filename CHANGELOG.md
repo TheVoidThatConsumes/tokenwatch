@@ -16,6 +16,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   contribute only printable runs; findings are attributed to the outer line
   and labeled with the decode chain. Negligible runtime cost on real repos
   (1 MiB adversarial inputs stay well under a second).
+- **TW-I2**: composite pairing. Two related signals that are only conclusive
+  together become one finding: an AWS access key ID plus a 40-char
+  `aws_secret_access_key` value (`AWS Access Key Pair`), and a GitHub token
+  plus GitHub-context use such as `GITHUB_TOKEN=...` or an `Authorization`
+  header (`GitHub Token Pair`). Only the exact half findings are superseded
+  (span-based), so unrelated secrets on the same line survive; weaker
+  assignment/entropy hits on both halves' lines are deduped per line, and a
+  decoded lone half of a reported pair is not reported again. Pairing is
+  proximity-bounded (5 lines, inclusive), capped per file, and deduped by
+  identity so a pair is never reported twice. The identity hash covers the
+  whole of both halves (including chars past position 40 of an over-long AWS
+  secret), so a baseline binds to the whole pair, while formatting changes
+  to the context do not change it. Pairing is nearest-half in line order, so
+  reordering lines can re-pair halves and change a pair's fingerprint.
+  Standalone tokens and lone key IDs keep their existing detections.
 
 ## [0.8.1] — 2026-12-22
 

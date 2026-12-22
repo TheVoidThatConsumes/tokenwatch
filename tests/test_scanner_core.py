@@ -6,10 +6,12 @@ import string
 import pytest
 
 from conftest import (
-    AWS_KEY, GITHUB_FINE_PAT, GITHUB_PAT, STRIPE_LIVE, HEX64, DB_DSN,
+    AWS_KEY, AWS_SECRET, GITHUB_FINE_PAT, GITHUB_PAT, STRIPE_LIVE, HEX64, DB_DSN,
 )
+from tokenwatch.baseline import finding_fingerprint
 from tokenwatch.scanner_core import (
-    decode_bytes, entropy_threshold, scan_text, shannon_entropy, _redact,
+    decode_bytes, entropy_threshold, scan_composites, scan_text, shannon_entropy,
+    _redact,
 )
 
 # Assembled at runtime so the source itself contains no secret-shaped literal.
@@ -278,3 +280,246 @@ def test_decoded_content_does_not_add_entropy_only_findings():
     hex_id = "0123456789abcdef" * 3   # assembled so the self-scan stays clean
     blob = base64.b64encode(('{"id": "%s"}' % hex_id).encode()).decode()
     assert scan_text("cfg = " + blob) == []
+
+
+# ---------------------------------------------------------------------------
+# TW-I2: composite pairing (AWS key + secret, GitHub token + context)
+# ---------------------------------------------------------------------------
+
+def _composites(text):
+    return [f for f in scan_text(text) if f["layer"] == "composite"]
+
+
+def test_aws_pair_is_one_composite_finding():
+    findings = scan_text(
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET}\n")
+    assert len(findings) == 1, findings
+    finding = findings[0]
+    assert finding["label"] == "AWS Access Key Pair"
+    assert finding["severity"] == "high"
+    assert finding["layer"] == "composite"
+    # Reported at the conclusive half (the secret), not the key id line.
+    assert finding["line"] == 2
+    # Both halves stay redacted in the displayed match.
+    assert AWS_KEY not in finding["match"]
+    assert AWS_SECRET not in finding["match"]
+
+
+def test_aws_pair_requires_both_halves():
+    key_only = scan_text(f'aws_access_key_id = "{AWS_KEY}"')
+    assert [f["label"] for f in key_only] == ["AWS Access Key ID"]
+
+    secret_only = scan_text(f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+    assert [f["label"] for f in secret_only] == ["AWS Secret Access Key (heuristic)"]
+
+    assert _composites(f'aws_access_key_id = "{AWS_KEY}"') == []
+    assert _composites(f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}") == []
+
+
+def test_aws_pair_outside_the_proximity_window_stays_single():
+    text = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+            + "filler = 1\n" * 10
+            + f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}\n")
+    assert _composites(text) == []
+    assert any(f["label"] == "AWS Access Key ID" for f in scan_text(text))
+    assert any(f["label"].startswith("AWS Secret Access Key") for f in scan_text(text))
+
+
+def test_github_pair_is_one_composite_finding():
+    findings = scan_text(f"GITHUB_TOKEN={GITHUB_PAT}")
+    assert len(findings) == 1, findings
+    assert findings[0]["label"] == "GitHub Token Pair"
+    assert findings[0]["severity"] == "high"
+    assert GITHUB_PAT not in findings[0]["match"]
+
+
+def test_github_authorization_header_pairs_and_dedupes_the_bearer_hit():
+    findings = scan_text(f"Authorization: Bearer {GITHUB_FINE_PAT}")
+    assert [f["label"] for f in findings] == ["GitHub Token Pair"]
+
+
+def test_github_pair_requires_both_halves():
+    # A token without GitHub context stays a single-token finding.
+    token_only = scan_text(f'token = "{GITHUB_PAT}"')
+    assert [f["label"] for f in token_only] == ["GitHub Personal Access Token"]
+    assert _composites(f'token = "{GITHUB_PAT}"') == []
+
+    # Context without a token is quiet (assembled so the source is not itself
+    # a high-entropy quoted assignment).
+    context_only = "GITHUB_TOKEN=" + "changeme"
+    assert scan_text(context_only) == []
+
+
+def test_github_single_token_patterns_are_kept_when_alone():
+    # Every standalone GitHub shape still hits its own pattern.
+    for text, expected in (
+        (f'token = "{GITHUB_PAT}"', "GitHub Personal Access Token"),
+        (f'token = "{GITHUB_FINE_PAT}"', "GitHub Fine-grained"),
+    ):
+        assert any(label.startswith(expected) for label in labels(text)), text
+
+
+def test_composite_supersedes_the_single_findings_it_covers():
+    # One pair is one finding: neither half is reported again on its own.
+    for text in (
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET}",
+        f"GITHUB_TOKEN={GITHUB_PAT}",
+    ):
+        found = [f["label"] for f in scan_text(text)]
+        assert len(found) == 1 and found[0].endswith("Pair"), found
+
+
+def test_composite_is_never_reported_twice():
+    pair = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+            f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}\n")
+    # The identical pair repeated: one composite, and the duplicate pair's
+    # halves keep their single findings rather than disappearing silently.
+    found = [f["label"] for f in scan_text(pair * 2)]
+    assert found.count("AWS Access Key Pair") == 1
+    assert "AWS Access Key ID" in found
+    assert "AWS Secret Access Key (heuristic)" in found
+
+
+def test_composite_fingerprint_binds_both_halves_and_is_stable():
+    def first(text):
+        finding = _composites(text)[0]
+        finding["file"] = "config/.env"
+        return finding
+
+    pair = first(f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+    # Reformatting the assignment does not change the identity...
+    reformatted = first(
+        f'aws_secret_access_key: "{AWS_SECRET}"\naws_access_key_id: {AWS_KEY}')
+    assert reformatted["match_sha256"] == pair["match_sha256"]
+    assert finding_fingerprint(reformatted) == finding_fingerprint(pair)
+
+    # ...but either half changing does break the baseline binding.
+    other_key = first(
+        f"AWS_ACCESS_KEY_ID={'AKIA' + 'QRSTUVWXYZ234567'}\n"
+        f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+    other_secret = first(
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET[:-1]}Z")
+    assert other_key["match_sha256"] != pair["match_sha256"]
+    assert other_secret["match_sha256"] != pair["match_sha256"]
+
+
+def test_github_composite_fingerprint_is_stable_across_formatting():
+    def first(text):
+        finding = _composites(text)[0]
+        finding["file"] = "ci.yml"
+        return finding
+
+    eq_form = first(f"GITHUB_TOKEN={GITHUB_PAT}")
+    colon_form = first(f"github_token: {GITHUB_PAT}")
+    assert eq_form["match_sha256"] == colon_form["match_sha256"]
+    assert finding_fingerprint(eq_form) == finding_fingerprint(colon_form)
+    # A different context is a different composite.
+    header = first(f"Authorization: Bearer {GITHUB_PAT}")
+    assert header["match_sha256"] != eq_form["match_sha256"]
+
+
+def test_decoded_pair_is_a_composite():
+    import base64
+    inner = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+             f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+    blob = base64.b64encode(inner.encode()).decode()
+    findings = scan_text("cfg = " + blob)
+    assert [f["label"] for f in findings] == ["AWS Access Key Pair [decoded: base64]"]
+
+
+def test_aws_pair_proximity_window_boundary():
+    # Pinned: halves 5 lines apart still pair, 6 lines apart do not.
+    def pair_count(gap):
+        text = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+                + "filler = 1\n" * (gap - 1)
+                + f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}\n")
+        return len(_composites(text))
+
+    assert pair_count(5) == 1
+    assert pair_count(6) == 0
+
+
+def test_aws_pair_does_not_hide_other_patterns_on_its_lines():
+    second_key = "AKIA" + "QRSTUVWXYZ234567"
+    found = labels(
+        f"AWS_ACCESS_KEY_ID={AWS_KEY} other = {second_key}\n"
+        f'AWS_SECRET_ACCESS_KEY={AWS_SECRET} gh = "{GITHUB_PAT}"\n')
+    assert found.count("AWS Access Key Pair") == 1
+    # The unpaired second key id on the key line is still reported.
+    assert "AWS Access Key ID" in found
+    # An unrelated secret on the secret line is still reported.
+    assert "GitHub Personal Access Token" in found
+
+
+def test_github_pair_does_not_hide_other_patterns_on_its_lines():
+    jwt = ("eyJ" + "hbGciOiJIUzI1NiJ9" + "."
+           + "eyJzdWIiOiIxIn0" + "." + "c2lnbmF0dXJlMTIz")
+    found = labels(
+        f'GITHUB_TOKEN= stripe = "{STRIPE_LIVE}"\n'
+        f'{GITHUB_PAT} jwt = "{jwt}"\n')
+    assert found.count("GitHub Token Pair") == 1
+    assert "Stripe Live Secret Key" in found   # context half's line
+    assert "JWT Structure" in found            # token half's line
+
+
+def test_aws_pair_identity_binds_the_full_secret_value():
+    # The pattern stops at 40 chars; the identity must not, or two values
+    # differing only past position 40 would share a fingerprint.
+    def identity(suffix):
+        finding = _composites(
+            f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+            f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}{suffix}")[0]
+        return finding["match_sha256"]
+
+    assert identity("TAILA") != identity("TAILB")
+
+
+def test_composite_covers_both_half_lines_for_every_rule():
+    # Consistency: AWS (key + secret) and GitHub (context + token) both claim
+    # both half lines for the weaker-layer dedupe.
+    _aws, aws = scan_composites(
+        f"AWS_ACCESS_KEY_ID={AWS_KEY}\nAWS_SECRET_ACCESS_KEY={AWS_SECRET}")
+    assert aws.lines == {1, 2}
+    _github, github = scan_composites(f"GITHUB_TOKEN=\n{GITHUB_PAT}")
+    assert github.lines == {1, 2}
+    # Only findings that actually exist are in the supersede spans.
+    assert len(aws.spans) == 2
+    assert len(github.spans) == 1
+
+
+def test_decoded_lone_half_of_a_reported_pair_is_not_reported_again():
+    import base64
+    pair = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+            f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}\n")
+    key_blob = base64.b64encode(AWS_KEY.encode()).decode()
+    secret_blob = base64.b64encode(
+        f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}".encode()).decode()
+    found = [f["label"] for f in scan_text(
+        pair + "b1 = " + key_blob + "\nb2 = " + secret_blob)]
+    assert found == ["AWS Access Key Pair"]
+
+
+def test_key_id_inside_the_secret_value_is_not_paired_with_itself():
+    # A 40-char value starting with an AKIA-shaped run is one secret, not a
+    # key + secret pair (the "/" keeps the key regex's trailing word boundary).
+    value = "AKIA" + "ABCDEFGHIJKLMNOP" + "/" + "x" * 19
+    found = labels(f"AWS_SECRET_ACCESS_KEY={value}")
+    assert not any(label.startswith("AWS Access Key Pair") for label in found)
+    assert "AWS Access Key ID" in found
+    assert "AWS Secret Access Key (heuristic)" in found
+
+
+def test_interleaved_pairing_is_nearest_in_line_order():
+    # Documented limitation: each strong half picks its nearest weak half and
+    # a weak half can serve several strong halves, so the first key is left
+    # single here. Reordering lines can re-pair halves.
+    second_key = "AKIA" + "QRSTUVWXYZ234567"
+    text = (f"AWS_ACCESS_KEY_ID={AWS_KEY}\n"
+            f"AWS_ACCESS_KEY_ID={second_key}\n"
+            f"AWS_SECRET_ACCESS_KEY={AWS_SECRET}\n"
+            f"AWS_SECRET_ACCESS_KEY={AWS_SECRET[:-1]}Z\n")
+    assert [(f["label"], f["line"]) for f in scan_text(text)] == [
+        ("AWS Access Key Pair", 3),
+        ("AWS Access Key Pair", 4),
+        ("AWS Access Key ID", 1),
+    ]
