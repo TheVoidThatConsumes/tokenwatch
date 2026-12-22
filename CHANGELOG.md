@@ -46,6 +46,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   ground truth. Collection is bounded (fixed detector/rejection keys, no
   matched text). A labeled fixture corpus (`tests/fixtures/stats_corpus/`)
   pins per-detector precision in `tests/test_stats.py`.
+- **TW-I4**: opt-in online verification. `verify-online <path> --yes` checks
+  whether detected GitHub tokens, Slack tokens and Stripe live keys are live
+  by calling their issuer (`GET api.github.com/user`,
+  `POST slack.com/api/auth.test`, `GET api.stripe.com/v1/balance`). It never
+  runs implicitly (the command and `--yes` are both required), scans the
+  working tree only (`--history` is not supported), and sends each secret only
+  to its documented issuer endpoint over HTTPS with redirects refused and
+  environment proxies disabled. Requests have a timeout, unique secrets are
+  checked once, `--max-checks` caps a run, and secrets are never printed or
+  logged (redacted output only). Results are valid/invalid/unknown/error; the
+  exit code is 1 when any credential is invalid and 0 otherwise. Providers are
+  one small table, so adding one is a single entry. Stdlib only (urllib), and
+  the module is imported lazily so the offline scan path is unchanged.
 
 ## [0.8.1] — 2026-12-22
 

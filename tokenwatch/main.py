@@ -6,6 +6,9 @@ Commands:
   report <path> [--history]          same as scan, but also writes JSON to reports/
   init [--force]                     generate the GitHub Actions workflow file
   verify                             self-check the detection layers
+  verify-online <path> --yes         opt-in: check detected credentials against
+                                     their issuer over the network (working tree
+                                     only; --history is not supported)
 
 Exit codes:
   0  clean
@@ -866,6 +869,32 @@ def show_diff(existing_text, new_text):
         print(f"  {line}")
 
 
+def cmd_verify_online(args):
+    """Opt-in online credential verification (TW-I4).
+
+    This is the only command that makes network calls, and it only does so
+    when the user passes it explicitly together with --yes. The module is
+    imported here, lazily, so the offline scan path never touches it.
+    """
+    try:
+        from tokenwatch.verify_online import (
+            DEFAULT_MAX_CHECKS, DEFAULT_TIMEOUT, run_verification,
+        )
+    except ImportError:  # script-dir layout
+        from verify_online import (
+            DEFAULT_MAX_CHECKS, DEFAULT_TIMEOUT, run_verification,
+        )
+
+    return run_verification(
+        args.path,
+        acknowledged=args.yes,
+        timeout=args.timeout if args.timeout is not None else DEFAULT_TIMEOUT,
+        max_checks=(
+            args.max_checks if args.max_checks is not None else DEFAULT_MAX_CHECKS
+        ),
+    )
+
+
 def cmd_verify(args):
     """Self-check both detection layers against synthetic inputs.
 
@@ -997,6 +1026,30 @@ def build_parser():
 
     verify_p = subparsers.add_parser("verify", help="confirm tokenwatch is working in this environment")
     verify_p.set_defaults(func=cmd_verify)
+
+    online_p = subparsers.add_parser(
+        "verify-online",
+        help="opt-in: check whether detected credentials are live by asking "
+             "their issuer (working tree only)",
+        description="Check whether credentials detected in a working tree are "
+                    "live by sending each one to its issuer. Requires --yes. "
+                    "Git history is not supported.",
+    )
+    online_p.add_argument("path", nargs="?", default=".", help="project directory (default: current dir)")
+    online_p.add_argument(
+        "--yes", action="store_true",
+        help="acknowledge that detected secrets will be sent to their issuer "
+             "over the network (required; verification never runs implicitly)",
+    )
+    online_p.add_argument(
+        "--timeout", type=float, default=None,
+        help="per-request timeout in seconds (default: 10)",
+    )
+    online_p.add_argument(
+        "--max-checks", type=int, default=None, dest="max_checks",
+        help="maximum number of credentials to check in one run (default: 50)",
+    )
+    online_p.set_defaults(func=cmd_verify_online)
 
     return parser
 

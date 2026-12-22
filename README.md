@@ -44,6 +44,7 @@ your-project/
     history_walker.py
     envelope.py
     main.py
+    verify_online.py
 ```
 
 Any folder name works. The CLI figures out its own location automatically.
@@ -114,6 +115,12 @@ tokenwatch scan . --json --stats
 ```
 tokenwatch scan . --history
 echo $?
+```
+
+**Check whether detected credentials are live** (opt-in; sends each secret to its issuer — see [Online verification](#online-verification-tw-i4--opt-in-sends-secrets)):
+
+```
+tokenwatch verify-online . --yes
 ```
 
 ## GitHub Actions integration
@@ -286,6 +293,55 @@ Notes:
 - History scans count each unique blob once (blobs are memoized by object id) while the history walker reports a repeated secret only once, so on `--history` runs `reported` can exceed the final finding list. Treat the proxy as a conservative lower bound there.
 - `tests/fixtures/stats_corpus/` is a small labeled corpus (true/false positives per detector, assembled from fragments); `tests/test_stats.py` computes precision from it and pins the values, so a detector regression changes the numbers.
 
+## Online verification (TW-I4) — opt-in, sends secrets
+
+> **Warning:** `verify-online` sends every detected credential to its issuer
+> over the network. Only run it on a machine and network you trust, and only
+> for credentials you own or are authorized to test. It never runs implicitly:
+> both the command and `--yes` are required.
+
+`scan`/`report`/`verify` are purely local. `verify-online` is the one command
+that talks to the network:
+
+```
+tokenwatch verify-online . --yes
+```
+
+It reuses the normal working-tree scan to find candidates (`.tokenwatchignore`
+and `# tokenwatch: ignore` apply), then asks each credential's issuer whether
+it is live:
+
+| Provider | Endpoint | Check |
+|----------|----------|-------|
+| GitHub tokens | `GET https://api.github.com/user` | read-only identity call |
+| Slack tokens | `POST https://slack.com/api/auth.test` | token validity |
+| Stripe live keys | `GET https://api.stripe.com/v1/balance` | read-only balance call |
+
+- **Working tree only.** `--history` is not supported (argparse rejects it):
+  old history blobs would multiply the secrets sent over the wire.
+- Each unique secret is checked once. `--max-checks` (default 50) caps the
+  requests per run and `--timeout` (default 10 s) bounds each socket operation
+  (connect/read), not total wall-clock time: DNS resolution is not bounded by
+  it.
+- A secret is only ever sent to its issuer's documented endpoint over HTTPS.
+  Redirects are refused and environment proxies are ignored, so a secret
+  cannot be routed to another host.
+- Output is redacted: the raw secret is never printed or logged, and
+  issuer-supplied text is either allowlisted or scrubbed.
+- Results are `valid`, `invalid`, `unknown` or `error`. Credential types with
+  no online check are `unknown` and are never sent.
+- Inline `# tokenwatch: ignore` and `.tokenwatchignore` apply, exactly as in a
+  normal scan. Baselines are **not** applied: a finding accepted by
+  `.tokenwatch.baseline` is still checked. Acceptance hides it from the gate,
+  it does not prove the credential is dead.
+- Exit codes: `1` if any credential is `invalid` (like a finding), `0`
+  otherwise (`unknown`/`error` do not gate), `2` if `--yes` is missing or the
+  path is unusable.
+
+Adding a provider is one entry in the `PROVIDERS` table in
+`tokenwatch/verify_online.py` (endpoint, labels, token patterns, check
+function).
+
 ## What gets skipped
 
 tokenwatch automatically skips files and directories that produce noise rather than signal:
@@ -320,7 +376,7 @@ tokenwatch deliberately does not:
 
 - Watch a repository live or continuously
 - Rotate or revoke leaked secrets automatically
-- Make any network calls — all analysis is local, reading only from the filesystem and the local `.git` directory
+- Make any network calls during `scan`, `report` or `verify` — all analysis is local, reading only from the filesystem and the local `.git` directory. The single exception is the explicit `verify-online --yes` command, which sends detected credentials to their issuer (see [Online verification](#online-verification-tw-i4--opt-in-sends-secrets))
 
 ## Development
 
