@@ -16,6 +16,11 @@ why it exists, what an attacker could exploit, the layers that compensate, and
 the regression test that pins the current behavior. Changing any of them must
 be an explicit decision: update this section and its test together.
 
+Detection quality is measurable: `python3 -m tokenwatch.benchmark CORPUS.jsonl`
+(TW-I6) reports per-detector and overall precision/recall/F1 against a labeled
+corpus, and the synthetic fixture corpus in `tests/fixtures/secretbench` pins
+the current numbers. The limits below are the tradeoffs those numbers reflect.
+
 | ID | Limit | Pinned by |
 |----|-------|-----------|
 | L1 | Generic quoted tokens shorter than 20 chars are only caught in assignment context | `test_short_quoted_token_is_only_caught_in_assignment_context` |

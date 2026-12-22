@@ -1,0 +1,117 @@
+{
+  "description": "Synthetic labeled corpus for the benchmark harness (TW-I6). Every credential is fake and stored as fragments (`parts`) so neither this manifest nor the assembler contains a secret-shaped literal: tokenwatch's own self-scan stays clean. assemble.py joins the parts at runtime (optionally base64-encodes them) and writes JSONL. Cases mirror the documented detection limits: `documented-example-aws-key` and `jwt-example` are benign text the scanner reports by design, and `short-auth-header` is a secret the scanner misses by design (SECURITY.md L1).",
+  "cases": [
+    {
+      "name": "aws-access-key",
+      "label": "secret",
+      "category": "api-key",
+      "parts": ["aws_key = \"", "AKIA", "ABCDEFGHIJKLMNOP", "\"\n"]
+    },
+    {
+      "name": "github-pat",
+      "label": "secret",
+      "category": "token",
+      "parts": ["GITHUB_TOKEN=", "ghp_", "a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2", "\n"]
+    },
+    {
+      "name": "stripe-live-key",
+      "label": "secret",
+      "category": "api-key",
+      "parts": ["stripe_key = \"", "sk_live_", "a1B2c3D4a1B2c3D4", "\"\n"]
+    },
+    {
+      "name": "db-connection-string",
+      "label": "secret",
+      "category": "database-url",
+      "parts": ["db = \"", "postgresql://", "admin", ":", "hunter2", "@db.internal:5432/prod", "\"\n"]
+    },
+    {
+      "name": "env-password",
+      "label": "secret",
+      "category": "password",
+      "parts": ["DB_PASSWORD=", "xK9m", "Q2pL8", "vN4wR7", "tY1zA5bC3dE", "\n"]
+    },
+    {
+      "name": "high-entropy-token",
+      "label": "secret",
+      "category": "generic-secret",
+      "parts": ["value = \"", "xK9m", "Q2pL8", "vN4wR7", "tY1zA5bC3dE", "\"\n"]
+    },
+    {
+      "name": "base64-wrapped-key",
+      "label": "secret",
+      "category": "encoded",
+      "prefix": "blob = ",
+      "parts": ["key = \"", "AKIA", "ABCDEFGHIJKLMNOP", "\""],
+      "encode": "base64"
+    },
+    {
+      "name": "pem-private-key",
+      "label": "secret",
+      "category": "private-key",
+      "parts": ["-----BEGIN ", "RSA PRIVATE KEY-----\n", "MIIEow", "IBAAKCAQEA", "\n", "-----END ", "RSA PRIVATE KEY-----\n"]
+    },
+    {
+      "name": "aws-key-pair",
+      "label": "secret",
+      "category": "cloud-credentials",
+      "parts": ["AWS_ACCESS_KEY_ID=", "AKIA", "ABCDEFGHIJKLMNOP", "\nAWS_SECRET_ACCESS_KEY=", "AbCd", "1234123412341234123412341234123412341234", "\n"]
+    },
+    {
+      "name": "short-auth-header",
+      "label": "secret",
+      "category": "auth-token",
+      "parts": ["headers = {\"X-Auth\": \"", "AbCd", "1234", "EfGh", "5678", "\"}\n"]
+    },
+    {
+      "name": "ordinary-code",
+      "label": "benign",
+      "category": "code",
+      "parts": ["def add(a, b):\n", "    return a + b\n"]
+    },
+    {
+      "name": "file-path",
+      "label": "benign",
+      "category": "path",
+      "parts": ["path = \"", "/usr/local/lib/python3.12/site-packages/foo.py", "\"\n"]
+    },
+    {
+      "name": "uuid-identifier",
+      "label": "benign",
+      "category": "identifier",
+      "parts": ["request_id = \"", "123e4567-e89b-12d3", "-a456-426614174000", "\"\n"]
+    },
+    {
+      "name": "placeholder-password",
+      "label": "benign",
+      "category": "placeholder",
+      "parts": ["password = \"", "changeme", "\"\n"]
+    },
+    {
+      "name": "documented-example-aws-key",
+      "label": "benign",
+      "category": "documentation",
+      "parts": ["# documented example: ", "AKIA", "IOSFODNN7EXAMPLE", "\n"]
+    },
+    {
+      "name": "jwt-example",
+      "label": "benign",
+      "category": "documentation",
+      "parts": ["sample = \"", "eyJhbGciOiJIUzI1", "NiIsInR5cCI6", "IkpXVCJ9", ".", "eyJzdWIiOiIxMjM0", "NTY3ODkwIn0", ".", "dozjgNryP4J3jVmNHl0", "w5N_XgL0n3I9PlFU", "P0THsR8U", "\"\n"]
+    },
+    {
+      "name": "integrity-hash",
+      "label": "benign",
+      "category": "dependency-lock",
+      "parts": ["integrity = \"", "sha512-", "abcdefghij", "klmnopqrst", "uvwxyz0123", "456789", "\"\n"]
+    },
+    {
+      "name": "sentence-base64",
+      "label": "benign",
+      "category": "encoded-text",
+      "prefix": "note = ",
+      "parts": ["hello world, just an ordinary sentence"],
+      "encode": "base64"
+    }
+  ]
+}

@@ -77,6 +77,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   `keyword-missing`. The new `tokenwatch rules [--json]` command lists
   id/label/severity/source (never regex internals) and re-validates the
   on-disk data. Every existing detection and test is preserved.
+- **TW-I6**: benchmark harness. `python3 -m tokenwatch.benchmark CORPUS.jsonl`
+  evaluates the scanner against a labeled JSONL corpus (`text`,
+  `label` secret/benign, optional `category`; SecretBench-compatible,
+  including its boolean label column), computing per-detector and overall
+  precision/recall/F1 plus a confusion breakdown by label. Malformed lines
+  are skipped with a warning (their text is never echoed), an empty or fully
+  malformed corpus reports `null` metrics and exits 2, `--limit` bounds a
+  large corpus and `--json` emits the report machine-readably (including
+  false-positive/false-negative sample identities for triage). A synthetic
+  fixture corpus
+  (`tests/fixtures/secretbench/`, assembled at runtime from fragments, no real
+  secrets) is pinned by `tests/test_benchmark.py`, and the measured numbers
+  are in the README. SecretBench itself is access-gated, so its numbers must
+  be produced by running the documented command on an export.
 
 ## [0.8.1] — 2026-12-22
 

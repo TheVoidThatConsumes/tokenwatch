@@ -305,6 +305,101 @@ Notes:
 - History scans count each unique blob once (blobs are memoized by object id) while the history walker reports a repeated secret only once, so on `--history` runs `reported` can exceed the final finding list. Treat the proxy as a conservative lower bound there.
 - `tests/fixtures/stats_corpus/` is a small labeled corpus (true/false positives per detector, assembled from fragments); `tests/test_stats.py` computes precision from it and pins the values, so a detector regression changes the numbers.
 
+## Benchmark (TW-I6)
+
+`tokenwatch/benchmark.py` measures the scanner against a labeled corpus:
+
+```
+python3 -m tokenwatch.benchmark CORPUS.jsonl [--limit N] [--json]
+```
+
+(zip layout: `python tokenwatch/benchmark.py CORPUS.jsonl`). The corpus is
+JSONL, one record per line:
+
+```json
+{"text": "the text to scan", "label": "secret", "category": "api-key"}
+```
+
+- `text` is scanned exactly like a file's content.
+- `label` is ground truth: `secret` or `benign`. JSON booleans are accepted
+  too (`true` = secret, `false` = benign), matching SecretBench's boolean
+  label column; `1`/`0` and `"true"`/`"false"` work as well.
+- `category` is optional metadata (a SecretBench-style secret type); a
+  non-string value is ignored. Extra fields are ignored, so a SecretBench
+  export maps over by copying the file content into `text` and the label into
+  `label`.
+- Blank lines are ignored. Malformed lines (bad JSON, missing text, unknown
+  label) are skipped with a warning and counted in the report; the warning
+  names the line and the reason only, never a field value, since a malformed
+  record may still hold a secret.
+
+For each detector (the `--stats` keys: `pattern:<label>`, `assignment`,
+`entropy`, `composite:<rule>`, `decoding`) and overall, a sample is a TP when
+the detector fires on a `secret` sample, a FP when it fires on a `benign` one,
+a FN when it does not fire on a secret, and a TN otherwise. The report carries
+per-detector and overall precision/recall/F1 plus a confusion breakdown by
+label, and `--json` also lists the flagged benign samples (`false_positives`,
+with the detectors that fired) and the missed secret samples
+(`false_negatives`) by line and category for triage -- never by text.
+`--limit N` evaluates a bounded subset of a large corpus; lines after the
+cutoff are not read, so the skipped count is partial.
+
+The command exits `2` when the corpus cannot be read or has no usable samples
+(empty or fully malformed), and `0` otherwise -- a benchmark that measured
+nothing must not pass silently in CI.
+
+Because the corpus is labeled per sample, not per span, a detector is credited
+whenever it fires on a secret sample even if another detector produced the
+finding a human would point at. Per-detector recall is measured against every
+secret, so a narrow provider rule reads low by construction; overall (any
+detector fires) is the scanner-level number. Detectors that never fire are
+omitted, and a metric with a zero denominator is `null`, never `0.0`.
+
+### Measured numbers
+
+**SecretBench: not recorded here.** The real SecretBench dataset (97,479
+labeled candidates from 818 public repositories) is distributed only through
+Google BigQuery / Cloud Storage after contacting the authors and signing a
+data protection agreement ([setu1421/SecretBench](https://github.com/setu1421/SecretBench)),
+so it cannot be fetched by this checkout. Fill its row in by exporting the
+dataset (see the mapping above) and running the documented command; nothing
+from it is vendored in this repository.
+
+**Synthetic fixture corpus** (fake credentials assembled at runtime from
+fragments, so the repository's own self-scan stays clean; its two false
+positives are a documented example AWS key and a JWT example, and its one
+miss is a short header token, SECURITY.md L1):
+
+| corpus | samples | precision | recall | F1 |
+|--------|---------|-----------|--------|----|
+| `tests/fixtures/secretbench` (synthetic) | 18 (10 secret / 8 benign) | 0.8182 | 0.9000 | 0.8571 |
+
+Per detector (same run):
+
+| detector | TP | FP | FN | precision | recall | F1 |
+|----------|----|----|----|-----------|--------|----|
+| overall | 9 | 2 | 1 | 0.8182 | 0.9000 | 0.8571 |
+| assignment | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| composite:AWS Access Key Pair | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| composite:GitHub Token Pair | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| decoding | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| entropy | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| pattern:AWS Access Key ID | 1 | 1 | 9 | 0.5000 | 0.1000 | 0.1667 |
+| pattern:Database Connection String | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| pattern:JWT Structure | 0 | 1 | 10 | 0.0000 | 0.0000 | 0.0000 |
+| pattern:PEM Private Key Header | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+| pattern:Stripe Live Secret Key | 1 | 0 | 9 | 1.0000 | 0.1000 | 0.1818 |
+
+Reproduced on 2026-12-22 with:
+
+```
+python3 tests/fixtures/secretbench/assemble.py /tmp/secretbench-mini.jsonl
+python3 -m tokenwatch.benchmark /tmp/secretbench-mini.jsonl
+```
+
+The fixture numbers are pinned by `tests/test_benchmark.py`, so a detection
+change moves them.
+
 ## Detection ruleset (TW-I5)
 
 Pattern rules are declarative data, not code: `tokenwatch/rules/core.json`
