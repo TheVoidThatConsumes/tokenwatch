@@ -10,12 +10,15 @@ Secrets leak into repositories constantly, usually by accident: a developer hard
 
 ## How it works
 
-Two independent detection layers, run together on every file:
+Three independent detection layers, run together on every file:
 
-- **Pattern matching** — regex signatures for known secret formats: AWS access keys, GitHub tokens (`ghp_`, `ghs_`, `gho_`), GitLab runner registration tokens (`GR1348`), JWT structure, PEM private key headers, database connection strings, Slack tokens, generic bearer tokens and API key assignments.
-- **Entropy scoring** — a secondary signal for high-randomness strings that don't match any known pattern (threshold: 4.5 bits/char). Real secrets tend to look statistically random; human-written config values do not. File and module paths are filtered out before scoring. Catches secrets tokenwatch doesn't have a signature for yet.
+- **Pattern matching** — regex signatures for known secret formats: AWS access keys, GitHub tokens (`ghp_`, `ghs_`, `gho_`, fine-grained `github_pat_`), GitLab runner registration tokens (`GR1348`), Stripe live keys, JWT structure, PEM private key headers, database connection strings, Slack tokens, generic bearer tokens and API key assignments.
+- **Assignment scanning** — keyword/value pairs such as `DB_PASSWORD=...`, including **unquoted** `.env`-style values, gated by entropy so placeholders like `changeme` or `os.getenv(...)` are not reported.
+- **Entropy scoring** — a secondary signal for high-randomness strings that don't match any known pattern. The threshold is alphabet-aware: a 64-character hex secret tops out at 4.0 bits/char and could never reach a fixed 4.5 threshold, so the bar scales with each candidate's alphabet and length (capped at 4.5). File and module paths, UUIDs, and integrity hashes are filtered out before scoring.
 
-Findings are redacted before they're ever stored or printed — only the first and last 4 characters of a matched secret are shown, the rest is masked.
+Findings are redacted before they're ever stored or printed: the mask keeps at most 25% of a secret's characters (proportional to its length), never a fixed 8.
+
+The deliberate heuristic tradeoffs (short generic tokens, all-letter values, digest-context hex, HMAC metadata) are documented with their compensating layers in [SECURITY.md](SECURITY.md) and pinned by regression tests.
 
 ## Install
 
@@ -33,6 +36,7 @@ Download the repository zip (GitHub → Code → Download ZIP) and extract the `
 your-project/
   tokenwatch/
     __init__.py
+    _version.py
     scanner_core.py
     file_walker.py
     history_walker.py
@@ -41,6 +45,8 @@ your-project/
 ```
 
 Any folder name works. The CLI figures out its own location automatically.
+
+**Supported Python:** 3.10 – 3.14 (`requires-python = ">=3.10"`).
 
 ## Getting started
 
@@ -58,7 +64,7 @@ tokenwatch verify
 python tokenwatch/main.py verify
 ```
 
-This runs both detection layers against synthetic inputs and confirms false-positive suppression is working. If everything passes, you're ready to scan.
+This runs every detection layer against synthetic inputs and confirms false-positive suppression is working. If everything passes, you're ready to scan.
 
 ## Usage
 
@@ -82,6 +88,12 @@ tokenwatch scan .
 tokenwatch scan . --history
 ```
 
+**Emit the shared Gossamer JSON envelope** (stdout is pure JSON; everything else goes to stderr):
+
+```
+tokenwatch scan . --history --json
+```
+
 **Save a report** — same as scan but writes a timestamped JSON to `reports/` inside the scanned project:
 
 ```
@@ -95,24 +107,19 @@ tokenwatch scan . --history
 echo $?
 ```
 
-0 means clean. 1 means findings present or workflow tamper detected.
-
 ## GitHub Actions integration
 
-The first time you run `scan`, tokenwatch automatically generates `.github/workflows/tokenwatch.yml` if it doesn't already exist — no separate setup step needed.
-
-You'll see:
+Generate the workflow once:
 
 ```
-tokenwatch: no workflow found — generated .github/workflows/tokenwatch.yml
-  run: git add .github/workflows/tokenwatch.yml
-       git commit -m 'add tokenwatch CI workflow'
-       git push
+tokenwatch init
 ```
 
-Commit and push the generated file to activate the CI gate. Once active, the workflow runs `scan . --history` on every push and pull request.
+Commit and push the generated `.github/workflows/tokenwatch.yml` (and `.tokenwatch_state`, see below) to activate the CI gate. Once active, the workflow runs `scan . --history` on every push and pull request.
 
-The generated workflow differs by install method. The pip layout installs tokenwatch via pip in CI and calls the console script directly. The zip layout calls the script by path. Both are generated automatically — no manual editing needed.
+Scanning is **read-only**: `scan` and `report` never create or modify workflows or state in the target repository. Only `init` writes CI configuration (or `scan --init-workflow` if you explicitly ask for it). If a read-only checkout prevents a write, tokenwatch reports a warning instead of crashing.
+
+The generated workflow differs by install method. The pip layout installs a **pinned** tokenwatch version in CI and calls the console script directly. The zip layout calls the script by path, quoted. Both workflows declare `permissions: contents: read` and pin actions by commit SHA.
 
 `fetch-depth: 0` is set in the generated workflow and is required — without it, Actions performs a shallow clone, `--history` can only see commits after the clone's truncation point, and the scan emits a `scan-coverage-gap` finding (first-class, exit 1) instead of silently under-scanning. Full history (`git fetch --unshallow`) restores complete coverage.
 
@@ -127,10 +134,11 @@ tokenwatch init --force
 
 ## Tamper detection
 
-tokenwatch hashes its own workflow file when it generates it and stores that hash in `.tokenwatch_state` at your repo root. On every subsequent scan, it:
+`init` hashes the workflow file it generated and stores that hash in `.tokenwatch_state` at your repo root. On every subsequent scan, tokenwatch:
 
-1. Recomputes the hash and compares — any content change is flagged.
-2. Checks that a `run:` line still calls `scan . --history` — catches a weakened command even if the hash was manually updated to cover it.
+1. Recomputes the SHA-256 over the workflow's raw bytes and compares — any content change is flagged.
+2. Parses every `run:` line and requires the scan step to be **exactly** `scan . --history` (or `python "<path>" scan . --history`). Shell operators such as `... || true` or `...; exit 0` are flagged, even if the stored hash was updated to match.
+3. Treats a **missing or malformed state file as tampering**, not as a first-run baseline. Deleting state cannot silently re-baseline trust.
 
 A tamper warning is printed to stderr before the scan runs and causes the process to exit 1, the same as a real finding. To restore a tampered workflow:
 
@@ -138,7 +146,7 @@ A tamper warning is printed to stderr before the scan runs and causes the proces
 tokenwatch init --force
 ```
 
-Commit both `.tokenwatch_state` and the restored workflow file.
+**Key handling:** commit both `.tokenwatch_state` and the workflow file, and protect changes to them with branch protection / required review. Anyone who can commit both can rewrite the baseline. For a cryptographic check, set a `TOKENWATCH_STATE_KEY` secret in CI: `init` then stores an HMAC-SHA256 of the workflow in state, and scans verify it, so an attacker who edits the workflow (and recomputes the plain hash) without the key is still caught. Losing the key means re-running `init --force` with a new one.
 
 ## Suppressing false positives
 
@@ -160,6 +168,82 @@ fixtures/*
 
 Patterns match both the full relative path and the bare filename. Note: `**` recursive matching is not supported — `tests/*` only matches files directly inside `tests/`, not nested subdirectories.
 
+Ignore patterns apply to history too, which means they can hide leaked secrets from the history scan. When patterns exclude paths that appear in git history, tokenwatch emits a `scan-coverage-gap` finding (`non_scored`, gate-failing) unless you pass `--allow-ignored-history` to say the exclusion is intentional.
+
+## Baselines (accepted findings)
+
+Use a baseline when a finding is a known non-credential (a fake key in a test fixture, a public example token) and should stay visible without failing CI:
+
+```
+tokenwatch scan . --history --baseline .tokenwatch.baseline
+```
+
+If `--baseline` is not given, `.tokenwatch.baseline` in the scanned path is used automatically when it exists. With no baseline file, behavior is unchanged.
+
+Format — versioned, human-reviewable JSON:
+
+```json
+{
+  "version": 1,
+  "entries": [
+    {
+      "fingerprint": "twfp1:<64 hex chars>",
+      "path": "optional/for/readability.py",
+      "rule": "PRIVATEKEY",
+      "reason": "fake PEM used by a UI test fixture",
+      "expires": "2027-06-30",
+      "approved_by": "optional"
+    }
+  ],
+  "hmac": "optional HMAC-SHA256 over the whole document"
+}
+```
+
+- `fingerprint` (required) hashes rule/secret type + path + commit/blob identity + a hash of the matched secret. Line numbers are deliberately excluded: moving code does not invalidate an entry, while a *different* secret in the same file does (PEM identities cover the whole key block, not just its header).
+- `reason` and `expires` (`YYYY-MM-DD`) are mandatory. An entry missing either makes the whole baseline invalid.
+- `path`/`rule` are optional cross-checks for reviewers. If present they must agree with the finding, otherwise the entry does not suppress.
+- No wildcards or globs are accepted anywhere. An entry is an exact identity.
+- The baseline document itself is scanned like any other file: a secret hidden in an extra field is still reported. Its own fingerprints are not mistakable for secrets, and the HMAC covers every field of the document, not just `entries`.
+
+Semantics: a matching live entry keeps the finding visible but non-gating. In the JSON envelope it appears as an accepted item (`baseline_suppressed: true`, `accepted: true`, `original_severity`, and `severity: "INFO"` so the suite's default gate passes), is excluded from tokenwatch's severity summary, and produces a `N finding(s) suppressed by baseline` warning. It suppresses only that exact fingerprint. Expired entries stop suppressing and warn; entries that match nothing warn as stale so they can be pruned.
+
+Security: the baseline is a repo file and therefore attacker-writable. Unsigned baselines that suppress findings produce a warning. A signed baseline is authenticated with HMAC-SHA256 over the canonicalized whole document (entries plus every other field).
+
+### Signing the baseline in CI
+
+1. Generate a key and store it as a CI secret named `TOKENWATCH_STATE_KEY`:
+
+   ```
+   python -c "import secrets; print(secrets.token_hex(32))"
+   ```
+
+2. Sign the baseline locally with the same value:
+
+   ```
+   TOKENWATCH_STATE_KEY=<key> python -c "from tokenwatch.baseline import sign_file; sign_file('.tokenwatch.baseline')"
+   ```
+
+3. Commit the signed baseline, and expose the secret to the scan step:
+
+   ```yaml
+   - name: run tokenwatch
+     env:
+       TOKENWATCH_STATE_KEY: ${{ secrets.TOKENWATCH_STATE_KEY }}
+     run: tokenwatch scan . --history
+   ```
+
+Warning semantics:
+
+- **Unsigned baseline that suppresses**: a warning is emitted, suppression still applies.
+- **Signed, key present, HMAC valid**: verified silently.
+- **Signed but `TOKENWATCH_STATE_KEY` is missing**: refused (fail closed) with a coverage-gap finding.
+- **Signed but any field was edited** (entries, version, extra fields, the HMAC itself): refused with a coverage-gap finding.
+- **Malformed or wildcard entries**: the file is rejected with a coverage-gap finding. **Duplicate fingerprints**: the duplicate is ignored with a warning and the first entry still applies. Expired entries stop suppressing and warn.
+
+The same `TOKENWATCH_STATE_KEY` also authenticates the workflow hash in `.tokenwatch_state`, so one secret covers both. Rotate by re-running `sign_file` (and `init --force` for the workflow state) with the new key.
+
+See `docs/baseline-examples/gossamer-suite.tokenwatch.baseline.json` for a real entry accepting a fake PEM fixture in gossamer-suite.
+
 ## What gets skipped
 
 tokenwatch automatically skips files and directories that produce noise rather than signal:
@@ -168,18 +252,25 @@ tokenwatch automatically skips files and directories that produce noise rather t
 
 **Binary extensions:** image, audio, video, archive, compiled, and font formats, and database files (`.db`, `.sqlite`, `.sqlite3`)
 
-**Minified and bundled assets:** any filename containing `.min.`, `.bundle.`, `.chunk.`, `.dev.`, or `.prod.` — these are machine-generated and produce large volumes of entropy false positives from webpack chunk paths and sourcemap hashes
+**Minified and bundled assets:** only files with a bundled-asset extension (`.js`, `.mjs`, `.cjs`, `.css`, `.map`) whose names contain `.min.`, `.bundle.`, or `.chunk.` are skipped. A `.dev.`/`.prod.` name segment no longer hides configuration files such as `secrets.dev.yaml`.
 
-**Binary content:** extensionless files are sniffed for null bytes and skipped if found
+**Binary content:** every file's first 8 KB is sniffed for null bytes and skipped if found (not just extensionless files).
 
-**Oversized files:** anything over 5 MB
+**Non-regular files:** symlinks are not followed, and FIFOs/sockets/devices are skipped (opened with `O_NOFOLLOW`/`O_NONBLOCK` where available) so a scan can never hang on a pipe or escape the scan root.
+
+**Oversized files:** anything over 5 MB is skipped and reported as a coverage-gap finding rather than silently dropped.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | Clean — no findings, workflow intact |
+| 0 | Clean — no findings; if a workflow exists it is intact (a *missing* workflow is only a warning, see below) |
 | 1 | Findings present, or workflow tamper detected |
+| 2 | Invalid invocation or environment error (bad path, git missing, unparseable arguments, unexpected crash) |
+
+Under `--json`, even error paths print a valid finding envelope (the failure is a `scan-coverage-gap` finding with `non_scored: true` plus a warning), so a CI consumer always has JSON to parse.
+
+A missing `.github/workflows/tokenwatch.yml` is reported as a warning ("CI gate is not configured") but does not fail the scan: nothing was tampered with, there is simply no gate yet. Run `tokenwatch init` to create it. Once a workflow exists, any modification or weakening is exit 1.
 
 ## Scope
 
@@ -188,6 +279,16 @@ tokenwatch deliberately does not:
 - Watch a repository live or continuously
 - Rotate or revoke leaked secrets automatically
 - Make any network calls — all analysis is local, reading only from the filesystem and the local `.git` directory
+
+## Development
+
+```
+python -m pip install -e ".[dev]"
+python -m pytest
+python -m build
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for the release history and the release steps.
 
 ## License
 

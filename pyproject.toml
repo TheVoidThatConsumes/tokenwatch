@@ -1,14 +1,16 @@
 [build-system]
-requires = ["setuptools>=68"]
+# setuptools>=77 is required for PEP 639 SPDX license metadata
+# (`license = "Apache-2.0"`); older setuptools fails the build (TW-11).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenwatch-cli"
-version = "0.7.1"
+version = "0.8.0"
 description = "Scan a repository for accidentally committed secrets"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "Apache-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["security", "secrets", "credentials", "git", "scanning", "devsecops"]
 authors = [
   { name = "tokenwatch Contributors" },
@@ -19,14 +21,18 @@ classifiers = [
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Security",
   "Topic :: Software Development :: Quality Assurance",
   "Topic :: Software Development :: Version Control :: Git",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "build>=1"]
 
 [project.urls]
 Homepage = "https://github.com/TheVoidThatConsumes/tokenwatch"
@@ -38,3 +44,8 @@ tokenwatch = "tokenwatch.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["tokenwatch*"]
+exclude = ["tests*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

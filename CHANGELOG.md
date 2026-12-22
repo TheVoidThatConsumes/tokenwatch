@@ -1,0 +1,151 @@
+# Changelog
+
+All notable changes to tokenwatch are documented here.
+Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.8.0] — 2026-12-22
+
+Security hardening release from a full adversarial audit (TW-01 … TW-26).
+
+### Fixed
+
+- **Root commit was never scanned** (TW-01): `diff-tree` now runs with
+  `--root`, so secrets in a repository's first commit are found.
+- **Crash paths emitted no JSON envelope** (TW-02): `--json` always prints a
+  valid envelope; errors become a `scan-coverage-gap` finding (`non_scored`)
+  plus a warning, and exit 2. Empty repos, missing git, bad paths and
+  malformed state no longer produce tracebacks or empty stdout.
+- **A scanned repo could hide itself** (TW-03): ignore patterns that exclude
+  paths present in git history now produce a gate-failing coverage gap unless
+  `--allow-ignored-history` is passed explicitly.
+- **Quoted/unicode paths and merge-only content were skipped** (TW-04): paths
+  are read NUL-delimited (`-z`), merges are diffed against their first parent,
+  and an unreadable blob is a coverage gap instead of silence.
+- **Tamper detection was bypassable** (TW-05): the scan step must be the exact
+  command (no `|| true`), missing/invalid state is tampering instead of a
+  silent re-baseline, and an optional `TOKENWATCH_STATE_KEY` enables HMAC
+  authentication of the workflow. Key handling is documented in the README.
+- **Scanning mutated the target repo** (TW-06): `scan`/`report` are read-only;
+  workflow/state generation happens only in `init` (or explicit
+  `scan --init-workflow`). Write failures are warnings.
+- **Entropy blind spots** (TW-07): added `github_pat_`, Stripe live keys and
+  unquoted keyword assignments; alphabet- and length-aware entropy threshold,
+  candidates up to 512 chars, minimum length 12.
+- **Filename exclusions hid real secrets** (TW-08): `.dev.`/`.prod.` no longer
+  skip configuration files; minified skipping is restricted to JS/CSS bundle
+  extensions; oversized skips are reported as coverage gaps.
+- **Misleading path handling** (TW-09): nonexistent or non-directory targets
+  exit 2 with a clear message (under `--json`, with an envelope).
+- **FIFO hangs and symlink escapes** (TW-10): only regular files are opened,
+  with `O_NOFOLLOW`/`O_NONBLOCK`; file symlinks are not followed.
+- **Packaging** (TW-11): `setuptools>=77` for PEP 639 license metadata; wheel
+  build/install is exercised in CI.
+- **History scope leaked outside the requested path** (TW-12): history paths
+  are filtered to the scanned subtree and rebased so history and working-tree
+  findings share one path base.
+- **Performance** (TW-13): one `git cat-file --batch` process, blob
+  memoization by object id, streaming oversized blobs, and a soft timeout that
+  emits a coverage-gap finding instead of letting the suite kill the scan.
+- **Concurrent report runs collided / non-atomic state** (TW-14): unique
+  filenames (timestamp + pid + random) and `os.replace`-based atomic writes.
+- **Support matrix and docs drift** (TW-15): requires Python >= 3.10 with
+  classifiers 3.10–3.14, exit code 2 documented, version never reports
+  "unknown" from a source checkout.
+- **Redaction exposed too much** (TW-16): proportional mask keeping at most
+  25% of a secret.
+- **Generated workflow hygiene** (TW-17): pinned install, `permissions:
+  contents: read`, quoted entrypoint.
+- **Vacuous self-scan** (TW-18): tokenwatch's own source is no longer ignored,
+  and `.tokenwatch_state` is no longer gitignored while the README says to
+  commit it.
+- **History/working-tree filters differed** (TW-19): both use the same path
+  filters, binary sniffing, size limit and decode policy.
+- **Locale-dependent encoding / lossy hashing** (TW-20): explicit
+  `utf-8-sig` + replacement decoding everywhere; `hash_file` hashes raw bytes.
+- **Repo hygiene** (TW-21): stale `.pytest_cache` removed, `.pytest_cache/`
+  ignored, CHANGELOG and release steps added.
+
+### Follow-up verification (TW-22 … TW-25)
+
+- **Commit listing failures looked like an empty repo** (TW-22): `list_commits`
+  now returns `[]` only when the repository genuinely has no commits. A
+  timeout, or an unborn HEAD while other refs hold commits, raises and is
+  surfaced as a `non_scored` "History could not be listed" coverage gap
+  (exit non-zero), instead of a silent clean pass.
+- **Entropy false positives on ordinary code** (TW-23): generic quoted
+  candidates must again be at least 20 characters, plain words/identifiers
+  without digits or secret symbols are ignored, camelCase/dotted identifiers
+  are skipped, and hex values in checksum/digest/etag/commit context are not
+  reported. `github_pat_`, Stripe keys, unquoted assignments and 64-hex
+  secrets are still detected.
+- **argparse usage errors left `--json` stdout empty** (TW-24): a usage error
+  now still prints a valid envelope to stdout (exit 2) before argparse's
+  stderr message.
+- **README exit-0 claim** (TW-25): corrected to match behavior — a missing
+  workflow is a warning, not a failure; only a present-but-modified workflow
+  is tampering.
+
+### Baselines (TW-26)
+
+- **Added a findings baseline/allowlist**: `--baseline PATH` on `scan`
+  (and `report`), defaulting to `.tokenwatch.baseline` in the scanned path
+  when present. Versioned JSON entries require a stable fingerprint
+  (rule/secret type + path + commit/blob identity + secret hash, never line
+  numbers), a reason, and an expiry date. Matching findings stay visible as
+  accepted items but do not gate; a new secret in the same file still fails;
+  expired/stale entries warn; wildcard or malformed entries fail closed;
+  optional HMAC-SHA256 signing uses `TOKENWATCH_STATE_KEY` and covers the
+  whole baseline document (entries plus every other field). The baseline
+  document is scanned like any other file, so a secret hidden in it is still
+  reported. Documented in the README with a real gossamer-suite example under
+  `docs/baseline-examples/`.
+
+### Baseline verification follow-ups (TW-27, TW-28)
+
+- **Baseline was a scan blind spot** (TW-27): the baseline document is no
+  longer excluded from tree/history scans, so a secret hidden in any field is
+  reported like in any other file. The HMAC now covers the canonicalized
+  whole document (entries plus every other field), and a tampered extra field
+  fails closed. `hmac` values are recognized as MAC metadata rather than
+  high-entropy secrets.
+- **Distinct PEMs sharing a header were indistinguishable** (TW-28): the
+  stable match hash for PEM findings now covers the whole key block (header
+  through footer), so two different keys with the same header have different
+  fingerprints. The displayed match remains the redacted header.
+
+### Documentation (R5)
+
+- Added `SECURITY.md` with the reviewed **detection limits**: generic quoted
+  tokens under 20 chars (assignment context only), 20+ mixed-case letter-only
+  values filtered as identifiers, hex in checksum/digest/etag/commit context
+  skipped, and `hmac`/`hash` metadata treated as a digest. Each entry records
+  why it exists, what an attacker could exploit, the compensating layers, and
+  the regression test that pins it (`tests/test_detection_limits.py`).
+- README now documents the baseline signing workflow for CI
+  (`TOKENWATCH_STATE_KEY` + `sign_file`) including unsigned/signed warning and
+  fail-closed semantics.
+- Corrected the README duplicate-baseline-entry semantics (ignored with a
+  warning; the first entry still suppresses, no coverage gap -- now pinned by
+  a test) and tightened SECURITY.md L2 to the real filter: no digit and none
+  of `+=$`, including separator-only `_ - / .` values.
+
+### Added
+
+- A real `pytest` suite under `tests/` covering every fix above.
+- GitHub Actions CI (`.github/workflows/tests.yml`) running the suite on
+  Python 3.10–3.14 plus a wheel build/install smoke test.
+
+### Notes
+
+- Commit `2b54cda`'s message ("Remove file_walker, history_walker, main,
+  scanner_core modules…") is misleading: it was a restructuring commit and
+  the modules were restored afterwards. Git history is not rewritten; this
+  note is the correction of record.
+- The `.tokenwatch_state` file is now meant to be committed (it is the tamper
+  baseline). It was previously gitignored while the README told users to
+  commit it.
+
+## [0.7.1] and earlier
+
+See the git history.

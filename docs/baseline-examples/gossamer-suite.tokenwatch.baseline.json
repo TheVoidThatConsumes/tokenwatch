@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "fingerprint": "twfp1:a195328ab3b7b661fad1a79f572a14f4d0c167fd9b28379c2cf93e931075168e",
+      "path": "packages/gossamer-web/tests/ui_logic.test.mjs",
+      "rule": "PRIVATEKEY",
+      "reason": "Fake PEM private key (body is the literal 'ABC') used only as a UI test fixture in ui_logic.test.mjs. It is not a credential and never was one.",
+      "expires": "2027-06-30",
+      "approved_by": "tokenwatch maintainers (TW-26)"
+    }
+  ]
+}

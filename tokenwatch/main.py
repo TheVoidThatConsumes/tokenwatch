@@ -2,54 +2,112 @@
 main.py — tokenwatch CLI entrypoint
 
 Commands:
-  scan <path> [--history]   scan working tree, optionally + git history
-  report <path> [--history] same as scan, but also writes JSON to reports/
-  init [--force]            generate the GitHub Actions workflow file
+  scan <path> [--history] [--json]   scan working tree, optionally + git history
+  report <path> [--history]          same as scan, but also writes JSON to reports/
+  init [--force]                     generate the GitHub Actions workflow file
+  verify                             self-check the detection layers
 
-Exit code 1 if any findings are present OR if workflow tampering is detected.
+Exit codes:
+  0  clean
+  1  findings present, or workflow tamper detected
+  2  invalid invocation / environment error (bad path, git missing, crash)
 
-On first run, scan automatically generates the GitHub Actions workflow
-if one doesn't already exist — no need to run init manually.
+Scan and report are read-only with respect to the target repository: they
+never generate workflows or write state. `init` (or scan --init-workflow) is
+the only thing that writes CI configuration.
 
-Tamper detection: tokenwatch hashes its own workflow file at generation
-time and stores that hash in .tokenwatch_state. On every subsequent scan
-it recomputes the hash and checks that the run: line still calls
-scan . --history. Any deviation is flagged before the scan runs.
+Tamper detection: `init` hashes its generated workflow and stores that hash
+in .tokenwatch_state. On every scan the hash is recomputed, the run: command
+is parsed and required to be exactly `scan . --history` (shell operators like
+`|| true` are rejected), and a missing/invalid state file is treated as
+tampering rather than quietly re-baselined. If TOKENWATCH_STATE_KEY is set,
+an HMAC over the workflow is verified too.
 """
 
 import argparse
 import hashlib
+import hmac
 import json
+import os
+import re
+import shlex
+import shutil
+import stat
 import sys
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     from tokenwatch import __version__
 except ImportError:
-    __version__ = "unknown"
+    try:
+        # Script-dir layout (python tokenwatch/main.py): the package dir is on
+        # sys.path but its parent is not, so `tokenwatch` is not importable.
+        from _version import SOURCE_VERSION as __version__
+    except ImportError:
+        __version__ = "unknown"
 
 try:
     from tokenwatch.file_walker import scan_directory
-    from tokenwatch.history_walker import scan_history, is_git_repo
+    from tokenwatch.history_walker import (
+        scan_history, is_git_repo, GitError, HISTORY_SCAN_TIMEOUT_SECONDS,
+    )
 except ImportError:
     from file_walker import scan_directory
-    from history_walker import scan_history, is_git_repo
+    from history_walker import (
+        scan_history, is_git_repo, GitError, HISTORY_SCAN_TIMEOUT_SECONDS,
+    )
 
 try:
     from tokenwatch.envelope import build_envelope
+    from tokenwatch.scanner_core import decode_bytes, coverage_gap
+    from tokenwatch.baseline import load_baseline, BaselineError
 except ImportError:
     from envelope import build_envelope
+    from scanner_core import decode_bytes, coverage_gap
+    from baseline import load_baseline, BaselineError
 
-STATE_FILE    = ".tokenwatch_state"
-REQUIRED_ARGS = "scan . --history"   # what the workflow run: line must contain
+STATE_FILE = ".tokenwatch_state"
+STATE_KEY_ENV = "TOKENWATCH_STATE_KEY"
+REQUIRED_ARGS = "scan . --history"   # exact command the workflow run: line must call
+
+# The workflow's scan step must be exactly one of:
+#   tokenwatch scan . --history
+#   python <path> scan . --history        (path may be quoted)
+# Anything else on a scan line (e.g. `... || true`, `...; exit 0`) is tampering.
+_SCAN_COMMAND_RE = re.compile(
+    r"""^(?:
+        tokenwatch
+        | python(?:3(?:\.\d+)?)?\s+(?:"[^"]+"|'[^']+'|\S+)
+        | python(?:3(?:\.\d+)?)?\s+-m\s+tokenwatch(?:\.main)?
+    )\s+scan\s+\.\s+--history$""",
+    re.VERBOSE,
+)
 
 
-# Workflow template for pip-installed tokenwatch (uses console script)
+class UsageError(Exception):
+    """Bad invocation: nonexistent path, wrong path type, missing git."""
+
+
+class ScanOutcome(NamedTuple):
+    findings: list
+    warnings: list
+
+
+# ---------------------------------------------------------------------------
+# Workflow templates
+# ---------------------------------------------------------------------------
+
 WORKFLOW_TEMPLATE_PIP = """\
 name: tokenwatch
 
 on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
   tokenwatch:
@@ -59,6 +117,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0        # full history — needed for --history scan
+          persist-credentials: false
 
       # action tags are mutable — pin the commit SHA (v5 line)
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -66,17 +125,19 @@ jobs:
           python-version: "3.12"
 
       - name: install tokenwatch
-        run: pip install tokenwatch-cli
+        run: pip install {version_spec}
 
       - name: run tokenwatch
         run: tokenwatch scan . --history
 """
 
-# Workflow template for zip/copy layout (uses python <path>)
 WORKFLOW_TEMPLATE_ZIP = """\
 name: tokenwatch
 
 on: [push, pull_request]
+
+permissions:
+  contents: read
 
 jobs:
   tokenwatch:
@@ -86,6 +147,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0        # full history — needed for --history scan
+          persist-credentials: false
 
       # action tags are mutable — pin the commit SHA (v5 line)
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -93,7 +155,7 @@ jobs:
           python-version: "3.12"
 
       - name: run tokenwatch
-        # path is relative to repo root — update this if you move tokenwatch
+        # path is shell-quoted and relative to repo root
         run: python {entrypoint} scan . --history
 """
 
@@ -112,18 +174,14 @@ def find_repo_root(start):
 
 
 def is_pip_installed():
-    """True if tokenwatch is installed as a package (regular or editable install).
+    """True if tokenwatch is installed as a package (regular or editable).
 
-    Uses importlib.metadata rather than inspecting __file__ so it works
-    correctly for editable installs (where __file__ points into the source
-    tree, not site-packages) and in virtualenv configurations where
-    site.getsitepackages() is unavailable.
+    Uses importlib.metadata rather than inspecting __file__ so editable
+    installs and unusual virtualenv layouts are handled correctly.
     """
     try:
         from importlib.metadata import version as _version
         # The distribution is published as tokenwatch-cli (pyproject `name`).
-        # Querying "tokenwatch" would never match and would misreport the
-        # pip layout as zip/copy, generating the wrong workflow.
         _version("tokenwatch-cli")
         return True
     except Exception:
@@ -131,182 +189,248 @@ def is_pip_installed():
 
 
 def detect_entrypoint(repo_root):
-    """Return the path to main.py relative to repo_root as a posix string.
-    Only called in zip/copy layout — not used when pip-installed."""
+    """Return main.py's path relative to repo_root as a posix string.
+    Only used in zip/copy layout."""
     script_path = Path(__file__).resolve()
     try:
         return script_path.relative_to(repo_root).as_posix()
     except ValueError:
         print(
             "warning: could not determine tokenwatch's path inside the repo — "
-            "defaulting to 'tokenwatch/main.py'. "
-            "Edit the run: line in the generated workflow if that's wrong.",
+            "defaulting to 'tokenwatch/main.py'.",
             file=sys.stderr,
         )
         return "tokenwatch/main.py"
 
 
 # ---------------------------------------------------------------------------
-# State file — persists workflow hash between runs
+# Atomic file writes
+# ---------------------------------------------------------------------------
+
+def _atomic_write(path, data):
+    """Write bytes via a temp file in the same directory + os.replace.
+
+    Concurrent writers can never observe a half-written file, and a crash
+    leaves either the old content or the new content, never a truncated mix.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# State file
 # ---------------------------------------------------------------------------
 
 def state_path(repo_root):
-    return repo_root / STATE_FILE
+    return Path(repo_root) / STATE_FILE
 
 
-def load_state(repo_root):
-    sp = state_path(repo_root)
-    if not sp.exists():
-        return {}
+def read_state(repo_root):
+    """Return (state_dict, problem).
+
+    problem is None when the file exists and parses to a JSON object, else a
+    human-readable string ('state file is missing' / 'malformed' / ...).
+    Never raises for missing/corrupt state and never silently treats it as an
+    empty baseline: callers decide, and tamper checking fails closed.
+    """
+    path = state_path(repo_root)
+    if not path.exists():
+        return {}, "state file is missing"
     try:
-        return json.loads(sp.read_text())
-    except (json.JSONDecodeError, OSError):
-        return {}
+        raw = path.read_bytes()
+    except OSError as exc:
+        return {}, f"state file is unreadable: {exc}"
+    try:
+        state = json.loads(decode_bytes(raw))
+    except json.JSONDecodeError as exc:
+        return {}, f"state file is malformed: {exc}"
+    if not isinstance(state, dict):
+        return {}, f"state file has unexpected JSON type {type(state).__name__}"
+    return state, None
 
 
 def save_state(repo_root, state):
-    state_path(repo_root).write_text(json.dumps(state, indent=2))
+    data = json.dumps(state, indent=2, sort_keys=True).encode("utf-8")
+    _atomic_write(state_path(repo_root), data)
 
 
 # ---------------------------------------------------------------------------
-# Workflow hashing
+# Workflow hashing / integrity
 # ---------------------------------------------------------------------------
 
 def hash_file(path):
-    """SHA-256 hash of a file's contents."""
-    content = Path(path).read_text(errors="ignore")
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+    """SHA-256 over the file's raw bytes (never over a lossy text decode)."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-# ---------------------------------------------------------------------------
-# Workflow generation
-# ---------------------------------------------------------------------------
+def workflow_hmac(data, key):
+    return hmac.new(key.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
 
 def workflow_path(repo_root):
-    return repo_root / ".github" / "workflows" / "tokenwatch.yml"
+    return Path(repo_root) / ".github" / "workflows" / "tokenwatch.yml"
+
+
+def _pinned_pip_spec():
+    """Pin the CI install when we know our own version (mutable install is
+    exactly the supply-chain problem tokenwatch exists to catch)."""
+    if __version__ and __version__ != "unknown":
+        return f"tokenwatch-cli=={__version__}"
+    return "tokenwatch-cli"
 
 
 def build_workflow_content(repo_root):
-    """Return the correct workflow content for the current install layout."""
+    """Return (workflow_content, entrypoint_or_None) for this install layout.
+
+    Every interpolated value is shell-quoted with shlex.quote: the entrypoint
+    is a filesystem path and must never be able to inject a second command.
+    """
     if is_pip_installed():
-        return WORKFLOW_TEMPLATE_PIP, None  # (content, entrypoint)
+        return WORKFLOW_TEMPLATE_PIP.format(
+            version_spec=shlex.quote(_pinned_pip_spec())
+        ), None
     entrypoint = detect_entrypoint(repo_root)
-    return WORKFLOW_TEMPLATE_ZIP.format(entrypoint=entrypoint), entrypoint
+    return WORKFLOW_TEMPLATE_ZIP.format(entrypoint=shlex.quote(entrypoint)), entrypoint
 
 
 def generate_workflow(repo_root):
-    """Write the workflow file, hash it, and save the hash to state."""
+    """Write the workflow file, hash it, and save hash/HMAC to state.
+
+    Only `init` (or an explicit scan --init-workflow) calls this; scanning is
+    otherwise read-only. Raises OSError on unwritable checkouts.
+    """
     wf_path = workflow_path(repo_root)
-    wf_path.parent.mkdir(parents=True, exist_ok=True)
     content, entrypoint = build_workflow_content(repo_root)
-    wf_path.write_text(content)
+    _atomic_write(wf_path, content.encode("utf-8"))
 
-    # store the hash immediately so the next scan has a baseline to compare
-    state = load_state(repo_root)
-    state["workflow_hash"] = hash_file(wf_path)
-    state["entrypoint"]    = entrypoint or "pip"
-    state["generated"]     = datetime.now(timezone.utc).isoformat()
+    state, _problem = read_state(repo_root)
+    data = wf_path.read_bytes()
+    state["workflow_hash"] = hashlib.sha256(data).hexdigest()
+    state["entrypoint"] = entrypoint or "pip"
+    state["generated"] = datetime.now(timezone.utc).isoformat()
+
+    key = os.environ.get(STATE_KEY_ENV)
+    if key:
+        state["workflow_hmac"] = workflow_hmac(data, key)
+        state["hmac_algorithm"] = "hmac-sha256"
+    else:
+        state.pop("workflow_hmac", None)
+        state.pop("hmac_algorithm", None)
+
     save_state(repo_root, state)
-
     return wf_path
 
 
-def show_diff(existing_text, new_text):
-    import difflib
-    existing_lines = existing_text.splitlines(keepends=True)
-    new_lines      = new_text.splitlines(keepends=True)
-    diff = list(difflib.unified_diff(
-        existing_lines, new_lines,
-        fromfile="existing", tofile="new",
-        lineterm="",
-    ))
-    if not diff:
-        print("  (no content changes)")
-        return
-    for line in diff[2:]:  # skip --- / +++ header lines
-        print(f"  {line}")
+def _run_command(line):
+    stripped = line.strip()
+    if not stripped.startswith("run:"):
+        return None
+    return stripped[len("run:"):].strip()
 
-
-def auto_init(repo_root, out=sys.stdout):
-    """Generate the workflow on first run. Silent if it already exists.
-
-    `out` is stderr when --json is active, so this notice never lands on
-    stdout and corrupts the envelope aggregate.py expects to parse there.
-    """
-    wf_path = workflow_path(repo_root)
-    if wf_path.exists():
-        return
-
-    generate_workflow(repo_root)
-
-    print(f"tokenwatch: no workflow found — generated {wf_path}", file=out)
-    print(f"  run: git add {wf_path.relative_to(repo_root)}", file=out)
-    print(f"       git commit -m 'add tokenwatch CI workflow'", file=out)
-    print(f"       git push", file=out)
-    print(file=out)
-
-
-# ---------------------------------------------------------------------------
-# Tamper detection — called before every scan
-# ---------------------------------------------------------------------------
 
 def check_workflow_integrity(repo_root):
-    """Check the workflow file hasn't been modified since it was generated.
+    """Inspect the workflow without writing anything.
 
-    Two checks:
-      1. Hash — SHA-256 of the current file vs the stored hash. A mismatch
-         means the file content changed, regardless of what changed.
-      2. run: line — confirms the scan command hasn't been weakened. Even if
-         the hash somehow matched, this is a belt-and-suspenders check that
-         the actual command being run on CI is still the full --history scan.
-
-    Returns a list of tamper warning strings, empty if everything is clean.
+    Returns (warnings, tampered). A missing workflow is 'not configured'
+    (warning, not tamper). A missing/invalid state file, a hash mismatch, a
+    bad HMAC, or a weakened/absent scan command is tampering.
     """
-    wf_path  = workflow_path(repo_root)
-    warnings = []
-
+    wf_path = workflow_path(repo_root)
     if not wf_path.exists():
-        return []  # workflow doesn't exist yet — auto_init will handle it
+        return ([f"no tokenwatch workflow found at {wf_path} — CI gate is not "
+                 f"configured (run 'tokenwatch init')"], False)
 
-    # read once — used for both hash check and run: line check
-    content = wf_path.read_text(errors="ignore")
-    state   = load_state(repo_root)
+    warnings = []
+    tampered = False
+    try:
+        data = wf_path.read_bytes()
+    except OSError as exc:
+        return ([f"workflow file is unreadable: {exc}"], True)
+    content = decode_bytes(data)
 
-    # Check 1 — hash
-    stored_hash = state.get("workflow_hash")
-    if not stored_hash:
-        # State file missing or predates tamper detection — hash current file
-        # and save as baseline. Trust it this once.
-        state["workflow_hash"] = hash_file(wf_path)
-        state["entrypoint"]    = "pip" if is_pip_installed() else detect_entrypoint(repo_root)
-        state["generated"]     = datetime.now(timezone.utc).isoformat()
-        save_state(repo_root, state)
-    else:
-        current_hash = hash_file(wf_path)
-        if current_hash != stored_hash:
-            warnings.append(
-                f"workflow file hash mismatch — file may have been tampered with\n"
-                f"  stored : {stored_hash[:16]}...\n"
-                f"  current: {current_hash[:16]}..."
-            )
-
-    # Check 2 — at least one run: line must still contain the full scan command.
-    # The pip template has two run: lines (pip install + tokenwatch scan) so we
-    # require ANY one of them to carry REQUIRED_ARGS, not all of them.
-    run_lines = [
-        line.strip() for line in content.splitlines()
-        if line.strip().startswith("run:")
-    ]
-    if not run_lines:
-        warnings.append("workflow run: line is missing — the scan step may have been removed")
-    elif not any(REQUIRED_ARGS in rl for rl in run_lines):
+    state, problem = read_state(repo_root)
+    if problem:
         warnings.append(
-            f"no workflow run: line calls '{REQUIRED_ARGS}' — "
-            f"the scan step may have been weakened or removed\n"
-            + "\n".join(f"  current: {rl}" for rl in run_lines)
+            f"{problem} — cannot verify workflow integrity. Deleting or "
+            f"corrupting state must not silently re-baseline; run "
+            f"'tokenwatch init --force' to regenerate both files."
         )
+        tampered = True
+    else:
+        stored_hash = state.get("workflow_hash")
+        if not stored_hash:
+            warnings.append(
+                "state file has no workflow_hash — cannot verify workflow "
+                "integrity; run 'tokenwatch init --force'"
+            )
+            tampered = True
+        else:
+            current_hash = hashlib.sha256(data).hexdigest()
+            if current_hash != stored_hash:
+                warnings.append(
+                    f"workflow file hash mismatch — file may have been tampered with\n"
+                    f"  stored : {stored_hash[:16]}...\n"
+                    f"  current: {current_hash[:16]}..."
+                )
+                tampered = True
 
-    return warnings
+        key = os.environ.get(STATE_KEY_ENV)
+        if key:
+            stored_mac = state.get("workflow_hmac")
+            if not stored_mac:
+                warnings.append(
+                    f"{STATE_KEY_ENV} is set but state has no workflow_hmac — "
+                    f"cannot authenticate the workflow; run 'tokenwatch init --force'"
+                )
+                tampered = True
+            elif not hmac.compare_digest(stored_mac, workflow_hmac(data, key)):
+                warnings.append(
+                    "workflow HMAC mismatch — file was changed without the "
+                    f"key in {STATE_KEY_ENV}"
+                )
+                tampered = True
+
+    run_commands = [c for c in (_run_command(l) for l in content.splitlines()) if c]
+    scan_commands = [c for c in run_commands if "scan" in c]
+    exact = [c for c in scan_commands if _SCAN_COMMAND_RE.match(c)]
+    weakened = [c for c in scan_commands if c not in exact]
+
+    if not scan_commands:
+        warnings.append(
+            f"workflow has no run: line invoking 'scan' — the scan step may "
+            f"have been removed"
+        )
+        tampered = True
+    else:
+        if not exact:
+            warnings.append(
+                f"no workflow run: line calls exactly '{REQUIRED_ARGS}' — "
+                f"the scan step may have been weakened or removed\n"
+                + "\n".join(f"  current: {c}" for c in scan_commands)
+            )
+            tampered = True
+        if weakened:
+            warnings.append(
+                "workflow scan step contains extra shell operators/arguments "
+                "(e.g. '|| true') and no longer gates the build:\n"
+                + "\n".join(f"  weakened: {c}" for c in weakened)
+            )
+            tampered = True
+
+    return warnings, tampered
 
 
 def print_tamper_warnings(warnings):
@@ -330,36 +454,81 @@ def print_tamper_warnings(warnings):
 # ---------------------------------------------------------------------------
 
 def is_suppressed(finding, scan_root):
-    """Return True if the source line carries a '# tokenwatch: ignore' comment.
+    """True if the source line carries a '# tokenwatch: ignore' comment.
 
     Only applies to working-tree findings (no 'commit' key). History blobs
     are immutable so suppression there is meaningless.
     """
-    if "commit" in finding:
+    if "commit" in finding or finding.get("layer") == "coverage":
         return False
     try:
         file_path = Path(scan_root) / finding["file"]
-        lines = file_path.read_text(errors="ignore").splitlines()
+        lines = decode_bytes(file_path.read_bytes()).splitlines()
         line_text = lines[finding["line"] - 1]  # finding["line"] is 1-indexed
         return "# tokenwatch: ignore" in line_text
     except (OSError, IndexError):
         return False
 
 
-def run_scan(path, history):
-    findings = [f for f in scan_directory(path) if not is_suppressed(f, path)]
+def run_scan(path, history, allow_ignored_history=False,
+             timeout=HISTORY_SCAN_TIMEOUT_SECONDS):
+    """Scan the working tree (and optionally history), returning ScanOutcome.
+
+    Working-tree and history findings share one path base (relative to the
+    scanned root), so the dedupe key is meaningful across both.
+    """
+    warnings = []
+    gaps = []
+
+    def on_skip(rel, reason):
+        if reason == "oversized":
+            gaps.append(coverage_gap(
+                rel.as_posix(),
+                f"file exceeds the {5 * 1024 * 1024} byte scan limit and was skipped",
+            ))
+        elif reason == "unreadable":
+            gaps.append(coverage_gap(rel.as_posix(), "file could not be read"))
+
+    findings = [
+        f for f in scan_directory(path, on_skip=on_skip)
+        if not is_suppressed(f, path)
+    ]
+    findings.extend(gaps)
+
     if history:
         if is_git_repo(path):
-            history_findings = scan_history(path)
-            working_tree_keys = {(f["match"], f["label"], f["file"]) for f in findings}
-            history_findings = [
-                f for f in history_findings
-                if (f["match"], f["label"], f["file"]) not in working_tree_keys
-            ]
-            findings += history_findings
+            result = scan_history(
+                path, timeout=timeout, allow_ignored=allow_ignored_history,
+            )
+            # Dedupe secrets already reported from the working tree, using the
+            # exact secret hash (not the lossy redacted display match).
+            # Coverage gaps are never deduped against each other: they describe
+            # different scopes (tree vs history) and both must stay visible.
+            by_key = {
+                (f.get("match_sha256") or f["match"], f["label"], f["file"]): f
+                for f in findings if f.get("layer") != "coverage"
+            }
+            for f in result.findings:
+                if f.get("layer") == "coverage":
+                    findings.append(f)
+                    continue
+                key = (f.get("match_sha256") or f["match"], f["label"], f["file"])
+                twin = by_key.get(key)
+                if twin is None:
+                    findings.append(f)
+                    continue
+                # Keep the history blob identity on the surviving working-tree
+                # twin so a baseline entry written for the immutable history
+                # blob still matches it.
+                if f.get("blob"):
+                    related = twin.setdefault("related_blobs", [])
+                    if f["blob"] not in related:
+                        related.append(f["blob"])
+            warnings.extend(result.warnings)
         else:
-            print(f"warning: {path} is not a git repository, skipping --history", file=sys.stderr)
-    return findings
+            warnings.append(f"{path} is not a git repository, skipping --history")
+
+    return ScanOutcome(findings=findings, warnings=warnings)
 
 
 def print_findings(findings, path, out=sys.stdout):
@@ -370,86 +539,200 @@ def print_findings(findings, path, out=sys.stdout):
     order = {"high": 0, "medium": 1, "low": 2}
     for f in sorted(findings, key=lambda x: order.get(x["severity"], 3)):
         commit_tag = f" [{f['commit']}]" if "commit" in f else ""
-        print(f"  {f['severity'].upper():6} {f['file']}:{f['line']}{commit_tag}  {f['label']}  {f['match']}", file=out)
+        accepted_tag = " [ACCEPTED]" if f.get("baseline_suppressed") else ""
+        match = f.get("match") or ""
+        print(f"  {f['severity'].upper():6} {f['file']}:{f['line']}{commit_tag}{accepted_tag}  {f['label']}  {match}", file=out)
 
 
 def write_report(findings, path):
-    scanned     = Path(path).resolve()
+    """Write a report with a collision-proof name using an atomic replace.
+
+    Returns the report path. Raises OSError if the target is unwritable;
+    callers turn that into a warning.
+    """
+    scanned = Path(path).resolve()
     reports_dir = scanned / "reports"
-    reports_dir.mkdir(exist_ok=True)
-    now          = datetime.now(timezone.utc)
-    timestamp    = now.strftime("%Y%m%d_%H%M%S")
-    report_path  = reports_dir / f"{scanned.name}_{timestamp}.json"
+    now = datetime.now(timezone.utc)
+    # microsecond timestamp + pid + random suffix: two concurrent report runs
+    # in the same second can never pick the same filename (TW-14)
+    timestamp = now.strftime("%Y%m%d_%H%M%S_%f")
+    unique = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    report_path = reports_dir / f"{scanned.name}_{timestamp}_{unique}.json"
     report = {
-        "tool":          "tokenwatch",
-        "version":       __version__,
-        "scanned_path":  str(scanned),
-        "generated":     now.isoformat(),
+        "tool": "tokenwatch",
+        "version": __version__,
+        "scanned_path": str(scanned),
+        "generated": now.isoformat(),
         "finding_count": len(findings),
-        "findings":      findings,
+        "findings": findings,
     }
-    report_path.write_text(json.dumps(report, indent=2))
+    _atomic_write(report_path, json.dumps(report, indent=2).encode("utf-8"))
     print(f"\nreport saved to {report_path}")
+    return report_path
+
+
+def _baseline_path(args):
+    """Explicit --baseline, else .tokenwatch.baseline in the scanned path."""
+    explicit = getattr(args, "baseline", None)
+    if explicit:
+        return Path(explicit)
+    candidate = Path(args.path) / ".tokenwatch.baseline"
+    return candidate if candidate.exists() else None
+
+
+def _apply_baseline_if_any(outcome, args, warnings, path=None):
+    """Apply the baseline (if any) to outcome.findings in place.
+
+    Any baseline problem fails closed: nothing is suppressed and a
+    non-scored coverage gap is added so the gate cannot pass silently.
+    """
+    if path is None:
+        path = _baseline_path(args)
+    if path is None:
+        return
+    try:
+        baseline = load_baseline(path)
+        suppressed, baseline_warnings = baseline.apply(
+            outcome.findings, key=os.environ.get(STATE_KEY_ENV),
+        )
+    except BaselineError as exc:
+        warnings.append(f"baseline not applied ({path}): {exc}")
+        outcome.findings.append(coverage_gap(
+            ".", f"Baseline could not be applied: {exc}",
+            label="Baseline could not be applied", severity="high",
+        ))
+        return
+    warnings.extend(baseline_warnings)
+    if suppressed:
+        warnings.append(f"{suppressed} finding(s) suppressed by baseline")
+
+
+def _gates(findings):
+    """Findings that still gate (accepted/baseline-suppressed ones do not)."""
+    return [f for f in findings if not f.get("baseline_suppressed")]
 
 
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
 
+def validate_target(path_str, history=False):
+    """Reject nonexistent/non-directory targets and a missing git early."""
+    path = Path(path_str)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        raise UsageError(f"path does not exist: {path_str}")
+    except OSError as exc:
+        raise UsageError(f"cannot access {path_str}: {exc}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise UsageError(f"path is not a directory: {path_str}")
+    if history and shutil.which("git") is None:
+        raise UsageError("git is required for --history but was not found on PATH")
+
+
+def _emit_failure(args, exc, exit_code):
+    """Never leave --json callers with empty stdout: emit a valid envelope
+    carrying the failure as a coverage gap, and exit non-zero (TW-02)."""
+    path = getattr(args, "path", ".")
+    if isinstance(exc, UsageError):
+        message = str(exc)
+    else:
+        message = f"{type(exc).__name__}: {exc}"
+    print(f"tokenwatch: error: {message}", file=sys.stderr)
+    if getattr(args, "json", False):
+        gap = coverage_gap(
+            ".", f"scan could not complete: {message}",
+            label="Scan failed", severity="high",
+        )
+        envelope = build_envelope([gap], path, warnings=[f"scan failed: {message}"])
+        print(json.dumps(envelope, indent=2))
+    return exit_code
+
+
+def _check_workflow(repo_root, warnings, init_workflow=False):
+    """Shared read-only integrity check for scan/report. Returns tampered."""
+    if init_workflow:
+        try:
+            wf = generate_workflow(repo_root)
+            warnings.append(f"generated workflow at {wf}")
+        except OSError as exc:
+            warnings.append(f"could not generate workflow: {exc}")
+    integrity_warnings, tampered = check_workflow_integrity(repo_root)
+    warnings.extend(integrity_warnings)
+    if tampered:
+        print_tamper_warnings(integrity_warnings)
+    return tampered
+
+
 def cmd_scan(args):
-    json_mode = getattr(args, "json", False)
-    out       = sys.stderr if json_mode else sys.stdout
-
-    # anchored off the scanned path, not Path.cwd() -- aggregate.py invokes
-    # this with cwd=repo and args.path potentially pointing elsewhere, so
-    # cwd and the scan target are not guaranteed to be the same directory.
-    repo_root = find_repo_root(Path(args.path))
-    tampered  = False
-
-    if repo_root:
-        auto_init(repo_root, out=out)
-        warnings = check_workflow_integrity(repo_root)
-        if warnings:
-            print_tamper_warnings(warnings)  # already stderr-only
-            tampered = True
-
-    findings = run_scan(args.path, args.history)
+    json_mode = args.json
+    try:
+        validate_target(args.path, history=args.history)
+        repo_root = find_repo_root(Path(args.path))
+        warnings = []
+        tampered = False
+        if repo_root:
+            tampered = _check_workflow(
+                repo_root, warnings, init_workflow=args.init_workflow,
+            )
+        baseline_path = _baseline_path(args)
+        outcome = run_scan(
+            args.path, args.history,
+            allow_ignored_history=args.allow_ignored_history,
+            timeout=args.timeout,
+        )
+        warnings.extend(outcome.warnings)
+        _apply_baseline_if_any(outcome, args, warnings, baseline_path)
+    except (UsageError, GitError, OSError, RuntimeError) as exc:
+        return _emit_failure(args, exc, 2)
+    except Exception as exc:  # never leak a traceback / empty stdout under --json
+        return _emit_failure(args, exc, 2)
 
     if json_mode:
-        # stdout carries ONLY the JSON envelope — this is the contract
-        # aggregate.py's json.loads(proc.stdout) depends on.
-        envelope = build_envelope(findings, args.path)
-        if tampered:
-            # surfaced via stderr as well, but the envelope must carry it
-            # too — gossamer's aggregate() forwards envelope warnings into
-            # the suite report, which is the only place CI humans see it.
-            envelope["warnings"] = ["workflow tamper detected"]
-            print("tokenwatch: workflow tamper detected (see stderr warning above)", file=sys.stderr)
+        # stdout carries ONLY the JSON envelope — the contract the suite's
+        # aggregate step depends on.
+        envelope = build_envelope(outcome.findings, args.path, warnings=warnings)
         print(json.dumps(envelope, indent=2))
     else:
-        print_findings(findings, args.path, out=out)
+        for w in warnings:
+            print(f"tokenwatch: warning: {w}", file=sys.stderr)
+        print_findings(outcome.findings, args.path)
 
-    # exit 1 if findings OR if the workflow was tampered with —
-    # a weakened CI gate is itself a security concern
-    return 1 if (findings or tampered) else 0
+    # exit 1 if gating findings OR workflow tampering; accepted findings do
+    # not gate but stay visible in the output above
+    return 1 if (_gates(outcome.findings) or tampered) else 0
 
 
 def cmd_report(args):
-    # same anchoring fix as cmd_scan -- see comment there.
-    repo_root = find_repo_root(Path(args.path))
-    tampered  = False
+    try:
+        validate_target(args.path)
+        repo_root = find_repo_root(Path(args.path))
+        warnings = []
+        tampered = False
+        if repo_root:
+            tampered = _check_workflow(repo_root, warnings)
+        baseline_path = _baseline_path(args)
+        outcome = run_scan(
+            args.path, args.history,
+            allow_ignored_history=args.allow_ignored_history,
+            timeout=args.timeout,
+        )
+        warnings.extend(outcome.warnings)
+        _apply_baseline_if_any(outcome, args, warnings, baseline_path)
+    except (UsageError, GitError, OSError, RuntimeError) as exc:
+        print(f"tokenwatch: error: {exc}", file=sys.stderr)
+        return 2
 
-    if repo_root:
-        auto_init(repo_root)
-        warnings = check_workflow_integrity(repo_root)
-        if warnings:
-            print_tamper_warnings(warnings)
-            tampered = True
-
-    findings = run_scan(args.path, args.history)
-    print_findings(findings, args.path)
-    write_report(findings, args.path)
-    return 1 if (findings or tampered) else 0
+    for w in warnings:
+        print(f"tokenwatch: warning: {w}", file=sys.stderr)
+    print_findings(outcome.findings, args.path)
+    try:
+        write_report(outcome.findings, args.path)
+    except OSError as exc:
+        # a read-only checkout must not turn a scan into a crash
+        print(f"tokenwatch: warning: could not write report: {exc}", file=sys.stderr)
+    return 1 if (_gates(outcome.findings) or tampered) else 0
 
 
 def cmd_init(args):
@@ -458,42 +741,67 @@ def cmd_init(args):
         print("error: not inside a git repository — run 'git init' first", file=sys.stderr)
         return 1
 
-    wf_path     = workflow_path(repo_root)
+    wf_path = workflow_path(repo_root)
     new_content, entrypoint = build_workflow_content(repo_root)
 
     if wf_path.exists():
-        if not args.force:
-            print(f"error: {wf_path} already exists — use --force to overwrite", file=sys.stderr)
-            return 1
-        existing_content = wf_path.read_text()
+        existing_content = decode_bytes(wf_path.read_bytes())
         if existing_content == new_content:
-            print(f"tokenwatch: {wf_path} is already up to date, nothing to do")
-            return 0
-        print(f"tokenwatch: overwriting {wf_path}")
-        print(f"  changes:")
-        show_diff(existing_content, new_content)
-        print()
+            # Content matches, but state may be missing/stale (e.g. it was
+            # deleted). `init` is the repair command, so refresh it instead of
+            # leaving scans permanently tamper-flagged.
+            state, problem = read_state(repo_root)
+            current_hash = hashlib.sha256(wf_path.read_bytes()).hexdigest()
+            if problem is None and state.get("workflow_hash") == current_hash:
+                print(f"tokenwatch: {wf_path} is already up to date, nothing to do")
+                return 0
+            print("tokenwatch: workflow content unchanged; refreshing .tokenwatch_state")
+        elif not args.force:
+            print(f"error: {wf_path} already exists and differs — use --force to overwrite", file=sys.stderr)
+            return 1
+        else:
+            print(f"tokenwatch: overwriting {wf_path}")
+            print("  changes:")
+            show_diff(existing_content, new_content)
+            print()
 
-    generate_workflow(repo_root)
+    try:
+        generate_workflow(repo_root)
+    except OSError as exc:
+        print(f"error: could not write workflow/state: {exc}", file=sys.stderr)
+        return 1
     print(f"tokenwatch: workflow written to {wf_path}")
     if entrypoint:
-        print(f"  entrypoint : python {entrypoint} scan . --history")
+        print(f'  entrypoint : python "{entrypoint}" scan . --history')
     else:
         print(f"  entrypoint : tokenwatch scan . --history  (pip install)")
-    print(f"  next steps : git add {wf_path.relative_to(repo_root)}")
-    print(f"               git commit -m 'add tokenwatch CI workflow'")
-    print(f"               git push")
+    print(f"  next steps : git add {wf_path.relative_to(repo_root)} {STATE_FILE}")
+    print("               git commit -m 'add tokenwatch CI workflow'")
+    print("               git push")
     return 0
 
 
-def cmd_verify(args):
-    """Run a self-check to confirm tokenwatch is working correctly in this
-    environment. Tests both detection layers against known synthetic inputs
-    and reports pass/fail for each check.
+def show_diff(existing_text, new_text):
+    import difflib
+    existing_lines = existing_text.splitlines(keepends=True)
+    new_lines = new_text.splitlines(keepends=True)
+    diff = list(difflib.unified_diff(
+        existing_lines, new_lines,
+        fromfile="existing", tofile="new",
+        lineterm="",
+    ))
+    if not diff:
+        print("  (no content changes)")
+        return
+    for line in diff[2:]:  # skip --- / +++ header lines
+        print(f"  {line}")
 
-    Intended to be run once after copying tokenwatch into a new repo.
-    Uses only synthetic, non-functional credential strings — nothing real
-    is scanned and nothing is written to disk."""
+
+def cmd_verify(args):
+    """Self-check both detection layers against synthetic inputs.
+
+    Uses only synthetic, non-functional credential strings — nothing real is
+    scanned and nothing is written to disk."""
     try:
         from tokenwatch.scanner_core import scan_text
     except ImportError:
@@ -530,7 +838,6 @@ def cmd_verify(args):
         findings = scan_text(sample)
 
         if expected_label is None:
-            # expect clean
             if findings:
                 print(f"  FAIL  {description}")
                 print(f"        unexpected finding: {findings[0]['label']}")
@@ -542,7 +849,7 @@ def cmd_verify(args):
             match = next(
                 (f for f in findings if f["label"].startswith(expected_label)
                  and f["layer"] == expected_layer),
-                None
+                None,
             )
             if match:
                 print(f"  PASS  {description}")
@@ -557,7 +864,7 @@ def cmd_verify(args):
     if failed:
         print(
             "\ntokenwatch may not work correctly in this environment. "
-            "Ensure you are running Python 3.9+ and all four files are present.",
+            "Ensure you are running Python 3.10+ and all modules are present.",
             file=sys.stderr,
         )
         return 1
@@ -581,13 +888,31 @@ def build_parser():
     scan_p.add_argument("path", nargs="?", default=".", help="project directory (default: current dir)")
     scan_p.add_argument("--history", action="store_true", help="also scan full git history")
     scan_p.add_argument("--json", action="store_true",
-                         help="emit the shared Gossamer finding-envelope JSON to stdout only "
-                              "(all other output moves to stderr)")
+                        help="emit the shared Gossamer finding-envelope JSON to stdout only "
+                             "(all other output moves to stderr)")
+    scan_p.add_argument("--timeout", type=float, default=HISTORY_SCAN_TIMEOUT_SECONDS,
+                        help=f"history scan time budget in seconds (default: {HISTORY_SCAN_TIMEOUT_SECONDS}); "
+                             f"exceeding it emits a coverage-gap finding")
+    scan_p.add_argument("--allow-ignored-history", action="store_true",
+                        help="explicitly allow .tokenwatchignore patterns to hide paths that "
+                             "appear in git history (otherwise this is a coverage-gap finding)")
+    scan_p.add_argument("--init-workflow", action="store_true",
+                        help="explicitly generate the CI workflow before scanning "
+                             "(scan is otherwise read-only)")
+    scan_p.add_argument("--baseline", metavar="PATH", default=None,
+                        help="baseline/allowlist JSON of accepted findings "
+                             "(default: .tokenwatch.baseline in the scanned path, if present)")
     scan_p.set_defaults(func=cmd_scan)
 
     report_p = subparsers.add_parser("report", help="scan and export findings to reports/")
     report_p.add_argument("path", nargs="?", default=".", help="project directory (default: current dir)")
     report_p.add_argument("--history", action="store_true", help="also scan full git history")
+    report_p.add_argument("--timeout", type=float, default=HISTORY_SCAN_TIMEOUT_SECONDS,
+                          help="history scan time budget in seconds")
+    report_p.add_argument("--allow-ignored-history", action="store_true",
+                          help="explicitly allow ignore patterns to hide history paths")
+    report_p.add_argument("--baseline", metavar="PATH", default=None,
+                          help="baseline/allowlist JSON of accepted findings")
     report_p.set_defaults(func=cmd_report)
 
     init_p = subparsers.add_parser("init", help="generate the GitHub Actions workflow file")
@@ -600,10 +925,32 @@ def build_parser():
     return parser
 
 
-def main():
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
-    args   = parser.parse_args()
-    exit_code = args.func(args)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # argparse exits 2 on usage errors and has already written its message
+        # to stderr. Under --json, stdout must still carry an envelope rather
+        # than being empty (TW-24).
+        if exc.code == 2 and "--json" in argv:
+            gap = coverage_gap(
+                ".", "invalid command line: arguments could not be parsed",
+                label="Scan failed", severity="high",
+            )
+            envelope = build_envelope(
+                [gap], ".", warnings=["scan failed: invalid command line"],
+            )
+            print(json.dumps(envelope, indent=2))
+        raise
+    try:
+        exit_code = args.func(args)
+    except KeyboardInterrupt:
+        print("tokenwatch: interrupted", file=sys.stderr)
+        exit_code = 130
+    except Exception as exc:  # last-resort: no tracebacks, always an envelope
+        exit_code = _emit_failure(args, exc, 2)
     sys.exit(exit_code)
 
 

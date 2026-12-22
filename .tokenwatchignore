@@ -1,1 +1,2 @@
-tokenwatch/*
+# tokenwatch scans its own source (dogfooding). Add only genuine noise here,
+# never the tool's own package directory.

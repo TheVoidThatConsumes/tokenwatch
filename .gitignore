@@ -1,14 +1,14 @@
 # generated output
 reports/
 
-# tokenwatch runtime files
-.tokenwatch_state
-
 # python
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
 
 # environments
 .venv/
@@ -17,6 +17,7 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
 # build artifacts
 build/
 dist/
