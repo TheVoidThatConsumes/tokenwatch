@@ -18,7 +18,7 @@ jobs:
       id-token: write   # Trusted Publishing
     steps:
       # action tags are mutable -- pin the commit SHA (v4 line)
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
       # action tags are mutable -- pin the commit SHA (v5 line)
