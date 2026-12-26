@@ -23,7 +23,7 @@ never generate workflows or write state. `init` (or scan --init-workflow) is
 the only thing that writes CI configuration.
 
 Tamper detection: `init` hashes its generated workflow and stores that hash
-in .tokenwatch_state. On every scan the hash is recomputed, the run: command
+in tw.state. On every scan the hash is recomputed, the run: command
 is parsed and required to be exactly `scan . --history` (shell operators like
 `|| true` are rejected), and a missing/invalid state file is treated as
 tampering rather than quietly re-baselined. If TOKENWATCH_STATE_KEY is set,
@@ -94,7 +94,8 @@ except ImportError:
         ssh_keygen_path,
     )
 
-STATE_FILE = ".tokenwatch_state"
+STATE_FILE = "tw.state"
+OLD_STATE_FILE = ".tokenwatch_state"
 STATE_KEY_ENV = "TOKENWATCH_STATE_KEY"
 ALLOWED_SIGNERS_FILE = ".github/allowed_signers"
 REQUIRED_ARGS = "scan . --history"   # exact command the workflow run: line must call
@@ -126,9 +127,9 @@ _SCAN_STRICT_COMMAND_RE = re.compile(
 # scan requires signatures and the state signature must exist before the run.
 _STATE_SIGNATURE_STEP = """\
       - name: require a signed state file
-        # The scan verifies .tokenwatch_state.sig; fail here with a clear
+        # The scan verifies tw.state.sig; fail here with a clear
         # message instead of deep inside the scan when it is missing.
-        run: test -s .tokenwatch_state.sig
+        run: test -s tw.state.sig
 """
 
 STRICT_SCAN_FLAGS = (
@@ -287,6 +288,24 @@ def state_path(repo_root):
     return Path(repo_root) / STATE_FILE
 
 
+def _resolve_state_path(repo_root):
+    """State path with a Phase-1 rename migration.
+
+    New name (`tw.state`) wins; the legacy `.tokenwatch_state` still reads with
+    a deprecation note so existing repositories keep working. Returns the new
+    path when neither exists (callers treat a missing file as tampering).
+    """
+    new_path = Path(repo_root) / STATE_FILE
+    if new_path.exists():
+        return new_path
+    old_path = Path(repo_root) / OLD_STATE_FILE
+    if old_path.exists():
+        print(f"note: state renamed from {OLD_STATE_FILE} to {STATE_FILE}",
+              file=sys.stderr)
+        return old_path
+    return new_path
+
+
 def parse_state(raw):
     """Parse state bytes into (state_dict, problem); never raises on content."""
     try:
@@ -306,7 +325,7 @@ def read_state(repo_root):
     Never raises for missing/corrupt state and never silently treats it as an
     empty baseline: callers decide, and tamper checking fails closed.
     """
-    path = state_path(repo_root)
+    path = _resolve_state_path(repo_root)
     if not path.exists():
         return {}, "state file is missing"
     try:
@@ -354,7 +373,7 @@ def build_workflow_content(repo_root):
 
     When the repo has an allowed_signers trust anchor, the workflow enforces
     it: --allowed-signers + --require-signature on the scan and a presence
-    check for .tokenwatch_state.sig. Without an anchor the plain command is
+    check for tw.state.sig. Without an anchor the plain command is
     kept, because signature verification is impossible there.
     """
     strict = (Path(repo_root) / ALLOWED_SIGNERS_FILE).is_file()
@@ -451,7 +470,7 @@ def check_workflow_integrity(repo_root, allowed_signers=None,
         return ([f"workflow file is unreadable: {exc}"], True)
     content = decode_bytes(data)
 
-    state_file = state_path(repo_root)
+    state_file = _resolve_state_path(repo_root)
     state_raw = None
     if not state_file.exists():
         state, problem = {}, "state file is missing"
@@ -751,12 +770,20 @@ def write_report(findings, path, stats=None):
 
 
 def _baseline_path(args):
-    """Explicit --baseline, else .tokenwatch.baseline in the scanned path."""
+    """Explicit --baseline, else tw.bsl in the scanned path (legacy
+    .tokenwatch.baseline still reads with a note, for migration)."""
     explicit = getattr(args, "baseline", None)
     if explicit:
         return Path(explicit)
-    candidate = Path(args.path) / ".tokenwatch.baseline"
-    return candidate if candidate.exists() else None
+    new_path = Path(args.path) / "tw.bsl"
+    if new_path.exists():
+        return new_path
+    old_path = Path(args.path) / ".tokenwatch.baseline"
+    if old_path.exists():
+        print("note: baseline renamed from .tokenwatch.baseline to tw.bsl",
+              file=sys.stderr)
+        return old_path
+    return None
 
 
 def _apply_baseline_if_any(outcome, args, warnings, path=None, stats=None,
@@ -1047,7 +1074,7 @@ def cmd_init(args):
             if problem is None and state.get("workflow_hash") == current_hash:
                 print(f"tokenwatch: {wf_path} is already up to date, nothing to do")
                 return 0
-            print("tokenwatch: workflow content unchanged; refreshing .tokenwatch_state")
+            print("tokenwatch: workflow content unchanged; refreshing tw.state")
         elif not args.force:
             print(f"error: {wf_path} already exists and differs — use --force to overwrite", file=sys.stderr)
             return 1
@@ -1237,7 +1264,7 @@ def build_parser():
                              "(scan is otherwise read-only)")
     scan_p.add_argument("--baseline", metavar="PATH", default=None,
                         help="baseline/allowlist JSON of accepted findings "
-                             "(default: .tokenwatch.baseline in the scanned path, if present)")
+                             "(default: tw.bsl in the scanned path, if present)")
     scan_p.add_argument("--allowed-signers", metavar="PATH", default=None,
                         help="allowed_signers file used to verify Ed25519 signatures on the "
                              "baseline/state (default: $TOKENWATCH_ALLOWED_SIGNERS, else "
@@ -1296,10 +1323,10 @@ def build_parser():
         "sign",
         help="create an Ed25519 detached signature (<file>.sig) with ssh-keygen",
         description="Sign a file's exact bytes with OpenSSH (namespace 'file'). "
-                    "Used for .tokenwatch.baseline and .tokenwatch_state; the "
+                    "Used for tw.bsl and tw.state; the "
                     "key is never printed.",
     )
-    sign_p.add_argument("file", help="file to sign (e.g. .tokenwatch.baseline)")
+    sign_p.add_argument("file", help="file to sign (e.g. tw.bsl)")
     sign_p.add_argument(
         "--key", metavar="PATH", default=None,
         help="signing key: a private key path, or a .pub whose private key is "

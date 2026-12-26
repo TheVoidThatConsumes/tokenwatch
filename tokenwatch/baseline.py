@@ -410,7 +410,7 @@ def sign_file(path, key=None):
     later edit fails verification.
 
     Documented one-liner for users:
-        python -c "from tokenwatch.baseline import sign_file; sign_file('.tokenwatch.baseline')"
+        python -c "from tokenwatch.baseline import sign_file; sign_file('tw.bsl')"
     """
     key = key or os.environ.get("TOKENWATCH_STATE_KEY")
     if not key:

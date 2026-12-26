@@ -60,7 +60,7 @@ def signer(tmp_path):
 
 
 def _baseline_for(project, finding, **entry_overrides):
-    """Write .tokenwatch.baseline accepting one finding; return its path."""
+    """Write tw.bsl accepting one finding; return its path."""
     entry = {
         "fingerprint": finding_fingerprint(finding),
         "reason": "known fixture, not a real credential",
@@ -68,7 +68,7 @@ def _baseline_for(project, finding, **entry_overrides):
     }
     entry.update(entry_overrides)
     return _write(
-        project / ".tokenwatch.baseline",
+        project / "tw.bsl",
         json.dumps({"version": 1, "entries": [entry]}, indent=2),
     )
 
@@ -638,7 +638,7 @@ def test_generated_workflow_enforces_signatures_with_anchor(
     content = workflow.read_text()
     assert "--allowed-signers .github/allowed_signers" in content
     assert "--require-signature" in content
-    assert "test -s .tokenwatch_state.sig" in content
+    assert "test -s tw.state.sig" in content
 
     sign_detached(repo / STATE_FILE, key=signer["key"])
     warnings, tampered = check_workflow_integrity(

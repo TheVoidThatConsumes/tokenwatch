@@ -5,8 +5,8 @@ OpenSSH's ssh-keygen is the crypto backend (namespace "file"), so tokenwatch
 stays dependency-free: no Python crypto library is imported. A signature is a
 sibling file over the exact bytes of the signed file:
 
-    .tokenwatch.baseline      -> .tokenwatch.baseline.sig
-    .tokenwatch_state         -> .tokenwatch_state.sig
+    tw.bsl      -> tw.bsl.sig
+    tw.state    -> tw.state.sig
 
 Verification is deliberately conservative:
 

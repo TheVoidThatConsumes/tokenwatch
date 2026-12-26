@@ -125,7 +125,7 @@ tokenwatch rules --json
 **Sign a baseline or state file** (Ed25519 detached signature, see [Baselines](#baselines-accepted-findings)):
 
 ```
-tokenwatch sign .tokenwatch.baseline
+tokenwatch sign tw.bsl
 ```
 
 **Check the exit code when scripting:**
@@ -149,7 +149,7 @@ Generate the workflow once:
 tokenwatch init
 ```
 
-Commit and push the generated `.github/workflows/tokenwatch.yml` (and `.tokenwatch_state`, see below) to activate the CI gate. Once active, the workflow runs `scan . --history` on every push and pull request.
+Commit and push the generated `.github/workflows/tokenwatch.yml` (and `tw.state`, see below) to activate the CI gate. Once active, the workflow runs `scan . --history` on every push and pull request.
 
 Scanning is **read-only**: `scan` and `report` never create or modify workflows or state in the target repository. Only `init` writes CI configuration (or `scan --init-workflow` if you explicitly ask for it). If a read-only checkout prevents a write, tokenwatch reports a warning instead of crashing.
 
@@ -168,7 +168,7 @@ tokenwatch init --force
 
 ## Tamper detection
 
-`init` hashes the workflow file it generated and stores that hash in `.tokenwatch_state` at your repo root. On every subsequent scan, tokenwatch:
+`init` hashes the workflow file it generated and stores that hash in `tw.state` at your repo root. On every subsequent scan, tokenwatch:
 
 1. Recomputes the SHA-256 over the workflow's raw bytes and compares — any content change is flagged.
 2. Parses every `run:` line and requires the scan step to be **exactly** `scan . --history` (or `python "<path>" scan . --history`). Shell operators such as `... || true` or `...; exit 0` are flagged, even if the stored hash was updated to match.
@@ -180,11 +180,11 @@ A tamper warning is printed to stderr before the scan runs and causes the proces
 tokenwatch init --force
 ```
 
-An intentional workflow edit does the same thing: a Dependabot bump of a pinned action SHA (or any manual edit) invalidates the state until `init --force` is run and the refreshed `.tokenwatch_state` is committed. Those PRs are red by design; merge deliberately and repair the state in the same window.
+An intentional workflow edit does the same thing: a Dependabot bump of a pinned action SHA (or any manual edit) invalidates the state until `init --force` is run and the refreshed `tw.state` is committed. Those PRs are red by design; merge deliberately and repair the state in the same window.
 
-**Key handling:** commit both `.tokenwatch_state` and the workflow file, and protect changes to them with branch protection / required review. Anyone who can commit both can rewrite the baseline. For a cryptographic check, set a `TOKENWATCH_STATE_KEY` secret in CI: `init` then stores an HMAC-SHA256 of the workflow in state, and scans verify it, so an attacker who edits the workflow (and recomputes the plain hash) without the key is still caught. Losing the key means re-running `init --force` with a new one.
+**Key handling:** commit both `tw.state` and the workflow file, and protect changes to them with branch protection / required review. Anyone who can commit both can rewrite the baseline. For a cryptographic check, set a `TOKENWATCH_STATE_KEY` secret in CI: `init` then stores an HMAC-SHA256 of the workflow in state, and scans verify it, so an attacker who edits the workflow (and recomputes the plain hash) without the key is still caught. Losing the key means re-running `init --force` with a new one.
 
-A detached Ed25519 signature over `.tokenwatch_state` (`.tokenwatch_state.sig`, verified against `allowed_signers`) is the durable alternative: commit it next to state and CI only needs the public key. See [Ed25519 signatures](#ed25519-signatures-preferred); `init` invalidates the signature, so re-sign after regenerating state.
+A detached Ed25519 signature over `tw.state` (`tw.state.sig`, verified against `allowed_signers`) is the durable alternative: commit it next to state and CI only needs the public key. See [Ed25519 signatures](#ed25519-signatures-preferred); `init` invalidates the signature, so re-sign after regenerating state.
 
 ## Suppressing false positives
 
@@ -213,10 +213,10 @@ Ignore patterns apply to history too, which means they can hide leaked secrets f
 Use a baseline when a finding is a known non-credential (a fake key in a test fixture, a public example token) and should stay visible without failing CI:
 
 ```
-tokenwatch scan . --history --baseline .tokenwatch.baseline
+tokenwatch scan . --history --baseline tw.bsl
 ```
 
-If `--baseline` is not given, `.tokenwatch.baseline` in the scanned path is used automatically when it exists. With no baseline file, behavior is unchanged.
+If `--baseline` is not given, `tw.bsl` in the scanned path is used automatically when it exists. With no baseline file, behavior is unchanged.
 
 Format — versioned, human-reviewable JSON:
 
@@ -253,13 +253,13 @@ Security: the baseline is a repo file and therefore attacker-writable. Unsigned 
 ### Ed25519 signatures (preferred)
 
 ```
-tokenwatch sign .tokenwatch.baseline     # writes .tokenwatch.baseline.sig
-tokenwatch sign .tokenwatch_state        # writes .tokenwatch_state.sig
+tokenwatch sign tw.bsl     # writes tw.bsl.sig
+tokenwatch sign tw.state        # writes tw.state.sig
 ```
 
 `sign` uses `ssh-keygen` (namespace `file`) and never prints key material. `--key PATH` accepts a private key, or a `.pub` whose private key is held by ssh-agent; without `--key` the first of `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub`, `id_rsa.pub` is used, so an agent-loaded key can sign without a key on disk.
 
-Verification is automatic when a `.sig` sits next to a baseline or `.tokenwatch_state`. The trust anchor is resolved in this order: `--allowed-signers PATH`, `$TOKENWATCH_ALLOWED_SIGNERS`, then `.github/allowed_signers` in the repo if it exists. The identity defaults to the first principal in that file and can be overridden with `--signer-identity PRINCIPAL`. A typical `allowed_signers` line:
+Verification is automatic when a `.sig` sits next to a baseline or `tw.state`. The trust anchor is resolved in this order: `--allowed-signers PATH`, `$TOKENWATCH_ALLOWED_SIGNERS`, then `.github/allowed_signers` in the repo if it exists. The identity defaults to the first principal in that file and can be overridden with `--signer-identity PRINCIPAL`. A typical `allowed_signers` line:
 
 ```
 maintainer@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
@@ -274,13 +274,13 @@ Semantics (fail closed):
 | absent | configured | baseline: warning (refused with `--require-signature`); state: tampering (exit 1) |
 | absent | missing | unchanged behavior (HMAC/unsigned warnings as before) |
 
-For `.tokenwatch_state`, a missing signature next to a configured anchor is tampering, not a warning: deleting `.sig` must not downgrade the check. For baselines the tool warns by default for compatibility, and `--require-signature` turns that into a refusal.
+For `tw.state`, a missing signature next to a configured anchor is tampering, not a warning: deleting `.sig` must not downgrade the check. For baselines the tool warns by default for compatibility, and `--require-signature` turns that into a refusal.
 
-The generated workflow enforces the durable path: when `.github/allowed_signers` exists, `init` writes the scan line as `... scan . --history --allowed-signers .github/allowed_signers --require-signature` and adds a `test -s .tokenwatch_state.sig` step. Removing either the flags or the signature is then detected as tampering, and the workflow no longer silently accepts unsigned baselines. Without an anchor the plain command is kept because verification is impossible.
+The generated workflow enforces the durable path: when `.github/allowed_signers` exists, `init` writes the scan line as `... scan . --history --allowed-signers .github/allowed_signers --require-signature` and adds a `test -s tw.state.sig` step. Removing either the flags or the signature is then detected as tampering, and the workflow no longer silently accepts unsigned baselines. Without an anchor the plain command is kept because verification is impossible.
 
 If `ssh-keygen` is missing while a signature must be verified, the scan refuses with a clear message. A state signature that fails verification is treated like a tampered workflow (exit 1). HMAC stays fully supported for automation and legacy repos; when only the HMAC is present, tokenwatch warns that Ed25519 is preferred. When Ed25519 verifies, a leftover HMAC field is advisory: without `TOKENWATCH_STATE_KEY` it warns instead of refusing suppression.
 
-`init` rewrites `.tokenwatch_state`, which invalidates its signature: re-sign it afterwards. The stale signature is removed (with a warning) on the next `init`, and any manual edit to a signed file makes verification fail until it is re-signed.
+`init` rewrites `tw.state`, which invalidates its signature: re-sign it afterwards. The stale signature is removed (with a warning) on the next `init`, and any manual edit to a signed file makes verification fail until it is re-signed.
 
 ### Signing the baseline with HMAC (automation/legacy)
 
@@ -293,7 +293,7 @@ If `ssh-keygen` is missing while a signature must be verified, the scan refuses 
 2. Sign the baseline locally with the same value:
 
    ```
-   TOKENWATCH_STATE_KEY=<key> python -c "from tokenwatch.baseline import sign_file; sign_file('.tokenwatch.baseline')"
+   TOKENWATCH_STATE_KEY=<key> python -c "from tokenwatch.baseline import sign_file; sign_file('tw.bsl')"
    ```
 
 3. Commit the signed baseline, and expose the secret to the scan step:
@@ -313,7 +313,7 @@ Warning semantics:
 - **Signed but any field was edited** (entries, version, extra fields, the HMAC itself): refused with a coverage-gap finding.
 - **Malformed or wildcard entries**: the file is rejected with a coverage-gap finding. **Duplicate fingerprints**: the duplicate is ignored with a warning and the first entry still applies. Expired entries stop suppressing and warn.
 
-The same `TOKENWATCH_STATE_KEY` also authenticates the workflow hash in `.tokenwatch_state`, so one secret covers both. Rotate by re-running `sign_file` (and `init --force` for the workflow state) with the new key.
+The same `TOKENWATCH_STATE_KEY` also authenticates the workflow hash in `tw.state`, so one secret covers both. Rotate by re-running `sign_file` (and `init --force` for the workflow state) with the new key.
 
 See `docs/baseline-examples/gossamer-suite.tokenwatch.baseline.json` for a real entry accepting a fake PEM fixture in gossamer-suite.
 
@@ -522,7 +522,7 @@ it is live:
   no online check are `unknown` and are never sent.
 - Inline `# tokenwatch: ignore` and `.tokenwatchignore` apply, exactly as in a
   normal scan. Baselines are **not** applied: a finding accepted by
-  `.tokenwatch.baseline` is still checked. Acceptance hides it from the gate,
+  `tw.bsl` is still checked. Acceptance hides it from the gate,
   it does not prove the credential is dead.
 - Exit codes: `1` if any credential is `invalid` (like a finding), `0`
   otherwise (`unknown`/`error` do not gate), `2` if `--yes` is missing or the

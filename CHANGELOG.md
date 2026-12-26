@@ -95,7 +95,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   `tokenwatch sign <file> [--key PATH]` creates `<file>.sig` with OpenSSH
   ssh-keygen (namespace `file`; a `.pub` key or no `--key` uses ssh-agent), so
   there is still no Python crypto dependency and key material is never
-  printed. `.tokenwatch.baseline.sig` and `.tokenwatch_state.sig` are
+  printed. `tw.bsl.sig` and `tw.state.sig` are
   auto-detected and verified on scan against `--allowed-signers` /
   `TOKENWATCH_ALLOWED_SIGNERS` / `.github/allowed_signers`, with the principal
   from `--signer-identity` (default: the first principal in the file). The
@@ -110,7 +110,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow
   for state and a warning for baselines. New `--require-signature` makes an
   unsigned baseline a refusal, and `init` now generates a strict workflow
   (`--allowed-signers .github/allowed_signers --require-signature` plus a
-  `test -s .tokenwatch_state.sig` step) whenever the repo has an anchor, so
+  `test -s tw.state.sig` step) whenever the repo has an anchor, so
   deleting a signature cannot downgrade CI. HMAC remains fully supported for
   automation and legacy repos and warns that Ed25519 is preferred when it is
   the only authentication; a verified Ed25519 signature makes an uncheckable
@@ -187,7 +187,7 @@ Security hardening release from a full adversarial audit (TW-01 … TW-26).
 - **Generated workflow hygiene** (TW-17): pinned install, `permissions:
   contents: read`, quoted entrypoint.
 - **Vacuous self-scan** (TW-18): tokenwatch's own source is no longer ignored,
-  and `.tokenwatch_state` is no longer gitignored while the README says to
+  and `tw.state` is no longer gitignored while the README says to
   commit it.
 - **History/working-tree filters differed** (TW-19): both use the same path
   filters, binary sniffing, size limit and decode policy.
@@ -219,7 +219,7 @@ Security hardening release from a full adversarial audit (TW-01 … TW-26).
 ### Baselines (TW-26)
 
 - **Added a findings baseline/allowlist**: `--baseline PATH` on `scan`
-  (and `report`), defaulting to `.tokenwatch.baseline` in the scanned path
+  (and `report`), defaulting to `tw.bsl` in the scanned path
   when present. Versioned JSON entries require a stable fingerprint
   (rule/secret type + path + commit/blob identity + secret hash, never line
   numbers), a reason, and an expiry date. Matching findings stay visible as
@@ -272,7 +272,7 @@ Security hardening release from a full adversarial audit (TW-01 … TW-26).
   scanner_core modules…") is misleading: it was a restructuring commit and
   the modules were restored afterwards. Git history is not rewritten; this
   note is the correction of record.
-- The `.tokenwatch_state` file is now meant to be committed (it is the tamper
+- The `tw.state` file is now meant to be committed (it is the tamper
   baseline). It was previously gitignored while the README told users to
   commit it.
 

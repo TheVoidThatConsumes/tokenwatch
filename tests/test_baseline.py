@@ -78,11 +78,23 @@ def test_matching_entry_suppresses_but_keeps_finding_visible(tmp_path, capsys):
 def test_default_baseline_path_is_used(tmp_path, capsys):
     _write(tmp_path / "leaked.py", f'aws = "{AWS_KEY}"\n')
     finding = scan_directory(tmp_path)[0]
-    _baseline(tmp_path / ".tokenwatch.baseline", [_entry(finding)])
+    _baseline(tmp_path / "tw.bsl", [_entry(finding)])
 
     code, out, _err = run_cli(["scan", str(tmp_path), "--json"], capsys)
     assert code == 0
     assert parse_envelope(out)["accepted_count"] == 1
+
+
+def test_legacy_baseline_name_still_discovered(tmp_path, capsys):
+    # Phase-1 migration: .tokenwatch.baseline still auto-discovers (with a note).
+    _write(tmp_path / "leaked.py", f'aws = "{AWS_KEY}"\n')
+    finding = scan_directory(tmp_path)[0]
+    _baseline(tmp_path / ".tokenwatch.baseline", [_entry(finding)])
+
+    code, out, err = run_cli(["scan", str(tmp_path), "--json"], capsys)
+    assert code == 0
+    assert parse_envelope(out)["accepted_count"] == 1
+    assert "renamed from .tokenwatch.baseline" in err
 
 
 def test_new_secret_in_same_file_still_gates(tmp_path, capsys):

@@ -50,7 +50,8 @@ MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5MB — skip huge files, likely not sou
 
 # Files we never scan — tokenwatch's own generated files
 DEFAULT_EXCLUDE_FILES = {
-    ".tokenwatch_state",   # our state file — contains hashes, not secrets
+    "tw.state",            # our state file — contains hashes, not secrets
+    ".tokenwatch_state",   # legacy state name (migration)
     ".tokenwatchignore",   # our ignore file
     "package-lock.json",   # npm integrity hashes — not secrets
     "yarn.lock",           # yarn integrity hashes

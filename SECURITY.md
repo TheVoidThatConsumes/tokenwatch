@@ -146,12 +146,12 @@ and `::test_keyword_window_is_bounded`.
 
 ## Baseline and state signatures
 
-Baselines and `.tokenwatch_state` are ordinary repo files and therefore
+Baselines and `tw.state` are ordinary repo files and therefore
 attacker-writable. Two authentication layers exist, both fail closed on any
 authentication failure:
 
-- **Ed25519 detached signatures (primary, TW-I7).** `.tokenwatch.baseline.sig`
-  and `.tokenwatch_state.sig` are OpenSSH signatures (namespace `file`) over
+- **Ed25519 detached signatures (primary, TW-I7).** `tw.bsl.sig`
+  and `tw.state.sig` are OpenSSH signatures (namespace `file`) over
   the exact file bytes, verified with `ssh-keygen -Y verify` against a
   committed allowed_signers file (`--allowed-signers`,
   `TOKENWATCH_ALLOWED_SIGNERS`, or `.github/allowed_signers`). The signed file

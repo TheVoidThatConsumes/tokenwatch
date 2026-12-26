@@ -92,7 +92,7 @@ def test_report_nonexistent_path_exits_2(tmp_path, capsys):
 
 
 def test_scan_is_read_only(repo, capsys):
-    # TW-06: scan must not create .github/workflows or .tokenwatch_state.
+    # TW-06: scan must not create .github/workflows or tw.state.
     _write(repo, "a.txt", "hello\n")
     code, _out, _err = run_cli(["scan", str(repo)], capsys)
     assert code == 0
